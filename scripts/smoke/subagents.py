@@ -38,7 +38,7 @@ MODEL_ENV = [] if LIVE else [f"GRIT_FREE_MODEL_URL={serve()}"]
 DATA = tempfile.mkdtemp(prefix="grit-subagents-")
 FAKE = os.path.join(DATA, "fakebin")
 PORT = random.randint(18900, 18999)
-CLAUDE_ROW = 3  # Kilo Free, two DeepSeek fallback models, then Claude
+CLAUDE_ROW = 6  # Kilo Free, the DeepSeek and Mistral fallback models, then Claude
 failures = 0
 
 FAKE_CLAUDE = """#!/usr/bin/env python3

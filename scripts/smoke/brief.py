@@ -161,8 +161,9 @@ try:
 
     print("-- Claude writes a Claude user's brief")
     g.switch_session(R)
-    # Dropdown row 3: after Kilo Free and the two fallback DeepSeek models.
-    check(g.set_model(3).get("modelIndex") == 100, "Claude (Opus) is selected")
+    # Dropdown row 6: after Kilo Free, the two fallback DeepSeek models and
+    # the three fallback Mistral models.
+    check(g.set_model(6).get("modelIndex") == 100, "Claude (Opus) is selected")
     g.new_thread(R)
     check(wait_for(lambda: "Writing a project brief for this folder with Claude (Sonnet"
                    in previews(g) or len(os.listdir(BRIEFS)) == 2),

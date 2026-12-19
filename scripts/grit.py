@@ -167,7 +167,7 @@ def main():
 
     elif cmd == "model":
         if len(sys.argv) < 3:
-            print("usage: model <index>  (0=OpenCode Free, 1=DeepSeek Flash, 2=DeepSeek Pro)")
+            print("usage: model <row>  (0=Kilo Free, then DeepSeek, Mistral, Claude; see prefs)")
             sys.exit(1)
         print(json.dumps(g.set_model(int(sys.argv[2])), indent=2))
     elif cmd == "prefs":

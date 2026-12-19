@@ -4,7 +4,7 @@
 
 **[gritcode.ai](https://gritcode.ai)** · [Download](https://github.com/lszl84/gritcode/releases/latest) · [Features](https://gritcode.ai/features/) · [Compare](https://gritcode.ai/compare/) · [♥ Sponsor](https://gritcode.ai/sponsor/)
 
-Runs [DeepSeek](https://platform.deepseek.com/) V4 Pro and V4.1 Flash with your API key, or free models through the [Kilo Gateway](https://kilo.ai/docs/gateway) with no key and no sign-up. It can also run Claude through your own [Claude Code](#claude) install.
+Runs [DeepSeek](https://platform.deepseek.com/) V4 Pro and V4.1 Flash or [Mistral](https://mistral.ai/) 5 Flash, 5 Nano and Large with your API key, or free models through the [Kilo Gateway](https://kilo.ai/docs/gateway) with no key and no sign-up. It can also run Claude through your own [Claude Code](#claude) install.
 
 ![Gritcode: importing a .gritsession and replaying its prompts in a new project (2× speed)](assets/screencast-clip.gif)
 
@@ -23,7 +23,7 @@ Get both from the [latest release](https://github.com/lszl84/gritcode/releases/l
 - **▶ Play:** the agent saves your project's run command, then one click builds and runs it with no AI round-trip. Output lands in the chat.
 - **Built-in editor:** a file tree plus tree-sitter syntax highlighting, smart indentation and save
 - **Threads:** several conversations per folder, all running at once, so an unrelated task starts with a clean context. Switch between them in the left pane; a mark tells you when one finished or failed while you were elsewhere.
-- **Subagents:** DeepSeek and Kilo models can hand work to subagents running in the background, and Claude Code's own subagents show up too. Each one is a thread under its parent that you can open and follow live.
+- **Subagents:** DeepSeek, Mistral and Kilo models can hand work to subagents running in the background, and Claude Code's own subagents show up too. Each one is a thread under its parent that you can open and follow live.
 - **Project brief:** the first new thread in a folder writes a short brief of the project, and every new thread starts with it
 - **Sessions:** history in SQLite. Export a thread to a `.gritsession` file (images included) and replay its prompts in a new project.
 - **Cross-project memory:** full-text search over past conversations, available to the agent through `grit_history_search` and `grit_history_fetch`, across all projects or just the folder's other threads
@@ -65,7 +65,7 @@ On other Linux distributions, install the equivalent development packages for wx
 
 ## API keys
 
-Click the ⚙ gear button in the bottom toolbar to open Settings, then paste your DeepSeek API key ([get one here](https://platform.deepseek.com/)). Keys are stored in the OS keyring: the macOS Keychain or the Linux Secret Service. Kilo Free needs no key.
+Click the ⚙ gear button in the bottom toolbar to open Settings, then paste your DeepSeek API key ([get one here](https://platform.deepseek.com/)) or your Mistral API key ([get one here](https://console.mistral.ai/api-keys)). Keys are stored in the OS keyring: the macOS Keychain or the Linux Secret Service. Kilo Free needs no key.
 
 ## Claude
 

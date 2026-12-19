@@ -26,8 +26,9 @@ public:
 
     // Resolves the effective model index (see RouteForIndex in chat_frame.cpp;
     // not a dropdown row). If the user has never explicitly picked a model,
-    // defaults to DeepSeek Pro (2) when an API key is stored, otherwise Kilo
-    // Free (0). Once the user changes the dropdown, that choice sticks
+    // defaults to DeepSeek Pro (2) when a DeepSeek API key is stored, to the
+    // first Mistral model when only a Mistral key is, otherwise to Kilo Free
+    // (0). Once the user changes the dropdown, that choice sticks
     // permanently.
     static int  GetLastModelIndex();
     static void SetLastModelIndex(int idx);
@@ -61,6 +62,7 @@ public:
 
     enum class Provider {
         DeepSeek,
+        Mistral,
     };
 
     // Returns empty wxString if no key is stored or the secret store is

@@ -304,13 +304,15 @@ struct ModelRoute {
 
 // A model index names a model independently of the dropdown layout, and is
 // what gets persisted: 0 is always the free tier (Kilo Gateway), 1.. map into
-// the DeepSeek list (remoteModels_) — which is either the live GET /models
-// result or the hardcoded fallback below, never both — and
-// kClaudeIndexBase.. are the Claude entries. The dropdown shows Claude after
-// DeepSeek, so a Claude entry's row depends on how many DeepSeek models are
-// listed; ModelRowForIndex / ModelIndexForRow convert.
+// the DeepSeek list — which is either the live GET /models result
+// (remoteModels_) or the hardcoded fallback below, never both —
+// kClaudeIndexBase.. are the Claude entries and kMistralIndexBase.. map into
+// the Mistral list, live or fallback like DeepSeek's. The dropdown shows
+// DeepSeek, then Mistral, then Claude, so a row depends on how many models
+// are listed before it; ModelRowForIndex / ModelIndexForRow convert.
 constexpr int kModelKiloFree = 0;
 constexpr int kClaudeIndexBase = 100;
+constexpr int kMistralIndexBase = 200;  // also in preferences.cpp
 
 // Claude models, run through the user's own Claude Code CLI.
 struct ClaudeModelEntry {
@@ -336,25 +338,37 @@ const std::vector<std::string>& FallbackDeepseekModels() {
 
 // The DeepSeek ids the dropdown shows: the live list when the fetch
 // succeeded, the fallback otherwise.
-const std::vector<std::string>& DeepseekModels(
-    const std::vector<std::string>& remoteModels) {
-    return remoteModels.empty() ? FallbackDeepseekModels() : remoteModels;
+const std::vector<std::string>& DeepseekModels(const RemoteModels& remoteModels) {
+    return remoteModels.deepseek.empty() ? FallbackDeepseekModels()
+                                         : remoteModels.deepseek;
+}
+
+// The same for Mistral.
+const std::vector<MistralModel>& MistralModels(const RemoteModels& remoteModels) {
+    return remoteModels.mistral.empty() ? MistralFallbackModels()
+                                        : remoteModels.mistral;
 }
 
 // Dropdown row for a model index, or -1 when that model isn't listed (a
-// DeepSeek index past the end of the current list).
-int ModelRowForIndex(int idx, const std::vector<std::string>& remoteModels) {
+// DeepSeek or Mistral index past the end of the current list).
+int ModelRowForIndex(int idx, const RemoteModels& remoteModels) {
     const int dsCount = (int)DeepseekModels(remoteModels).size();
+    const int miCount = (int)MistralModels(remoteModels).size();
+    if (idx >= kMistralIndexBase)
+        return idx - kMistralIndexBase < miCount ? 1 + dsCount + (idx - kMistralIndexBase)
+                                                 : -1;
     if (idx >= kClaudeIndexBase && idx < kClaudeIndexBase + kClaudeModelCount)
-        return 1 + dsCount + (idx - kClaudeIndexBase);
+        return 1 + dsCount + miCount + (idx - kClaudeIndexBase);
     if (idx >= 0 && idx <= dsCount) return idx;
     return -1;
 }
 
-int ModelIndexForRow(int row, const std::vector<std::string>& remoteModels) {
+int ModelIndexForRow(int row, const RemoteModels& remoteModels) {
     const int dsCount = (int)DeepseekModels(remoteModels).size();
+    const int miCount = (int)MistralModels(remoteModels).size();
     if (row <= dsCount) return row;
-    return kClaudeIndexBase + (row - 1 - dsCount);
+    if (row <= dsCount + miCount) return kMistralIndexBase + (row - 1 - dsCount);
+    return kClaudeIndexBase + (row - 1 - dsCount - miCount);
 }
 
 // The free model's endpoint. GRIT_FREE_MODEL_URL overrides it: a test/dev
@@ -365,7 +379,7 @@ const char* FreeModelUrl() {
     return url && *url ? url : "https://api.kilo.ai/api/gateway/chat/completions";
 }
 
-ModelRoute RouteForIndex(int idx, const std::vector<std::string>& remoteModels) {
+ModelRoute RouteForIndex(int idx, const RemoteModels& remoteModels) {
     if (idx == kModelKiloFree) {
         // Kilo Gateway free tier: kilo-auto/free auto-routes to whichever
         // free model is currently available. OpenAI-compatible, no API key,
@@ -382,6 +396,16 @@ ModelRoute RouteForIndex(int idx, const std::vector<std::string>& remoteModels) 
         return {"", kClaudeModels[idx - kClaudeIndexBase].id, false,
                 Preferences::Provider::DeepSeek, kOutputTokenMax, 1000000,
                 /*claudeCli=*/true};
+    }
+
+    if (idx >= kMistralIndexBase) {
+        const std::vector<MistralModel>& models = MistralModels(remoteModels);
+        size_t i = (size_t)(idx - kMistralIndexBase);
+        if (i < models.size()) {
+            return {MistralChatUrl().c_str(), models[i].id.c_str(), true,
+                    Preferences::Provider::Mistral, kOutputTokenMax,
+                    models[i].contextWindow};
+        }
     }
 
     // DeepSeek models occupy indices >= 1. `remoteModels` is the single
@@ -424,7 +448,7 @@ wxString RemoteModelLabel(const std::string& id) {
 // can't hand that loop to Claude Code, so it finishes on the model the turn
 // started with.
 ModelRoute CompletionRoute(int currentIdx, int turnIdx,
-                           const std::vector<std::string>& remoteModels) {
+                           const RemoteModels& remoteModels) {
     ModelRoute route = RouteForIndex(currentIdx, remoteModels);
     if (route.claudeCli) route = RouteForIndex(turnIdx, remoteModels);
     if (route.claudeCli) route = RouteForIndex(kModelKiloFree, remoteModels);
@@ -433,9 +457,10 @@ ModelRoute CompletionRoute(int currentIdx, int turnIdx,
 
 // Model index for a subagent started by a turn on `parentModel`: a DeepSeek
 // Pro model's matching Flash model when listed (a fraction of the price),
-// otherwise the parent's own model (`parentIdx` when it isn't listed).
+// otherwise the parent's own model (`parentIdx` when it isn't a listed
+// DeepSeek model, which covers Mistral).
 int SubagentModelIndex(const std::string& parentModel, int parentIdx,
-                       const std::vector<std::string>& remoteModels) {
+                       const RemoteModels& remoteModels) {
     const auto& ds = DeepseekModels(remoteModels);
     auto indexOf = [&ds](const std::string& id) {
         auto it = std::ranges::find(ds, id);
@@ -462,9 +487,9 @@ constexpr const char* kSubagentNote =
 
 // Model that writes a project brief: one of the provider the user picked,
 // so the folder's README and file names go to no one else. DeepSeek: its
-// Flash model (cheap and fast); Claude: Sonnet, through the CLI; the free
-// model: itself.
-int BriefModelIndex(int idx, const std::vector<std::string>& remoteModels) {
+// Flash model (cheap and fast); Claude: Sonnet, through the CLI; Mistral and
+// the free model: the model itself.
+int BriefModelIndex(int idx, const RemoteModels& remoteModels) {
     const ModelRoute route = RouteForIndex(idx, remoteModels);
     if (!route.claudeCli) return SubagentModelIndex(route.model, idx, remoteModels);
     for (int i = 0; i < kClaudeModelCount; ++i)
@@ -495,6 +520,7 @@ wxString ModelLabelForId(const std::string& id) {
     }
     if (IsClaudeModelId(id)) return wxString::FromUTF8("Claude (" + id + ")");
     if (id.rfind("deepseek-", 0) == 0) return RemoteModelLabel(id);
+    if (IsMistralModelId(id)) return wxString::FromUTF8(MistralModelLabel(id));
     return wxString::FromUTF8(id);
 }
 
@@ -1769,6 +1795,8 @@ ChatFrame::ChatFrame()
                 {"models", std::move(models)},
                 {"hasDeepseekKey",
                  Preferences::HasApiKey(Preferences::Provider::DeepSeek)},
+                {"hasMistralKey",
+                 Preferences::HasApiKey(Preferences::Provider::Mistral)},
                 {"enableGritHistory", Preferences::GetEnableGritHistory()},
             };
         });
@@ -2002,8 +2030,8 @@ ChatFrame::ChatFrame()
     ApplyMacStyle({this, canvas_, sendBtn_, importPanel_});
 #endif
 
-    // Discover current DeepSeek model ids (e.g. a newly shipped flash) and
-    // merge them into the dropdown. No-op when no API key is configured.
+    // Discover the providers' current model ids (e.g. a newly shipped flash)
+    // and put them in the dropdown. No-op when no API key is configured.
     FetchRemoteModelsAsync();
 }
 
@@ -2172,6 +2200,7 @@ ChatFrame::~ChatFrame() {
     themeTimer_.Stop();
     for (PlayRun& run : plays_) StopPlay(run);
     if (persistWorker_.joinable()) persistWorker_.join();
+    remoteModelsCancel_.cancelled.store(true);
     if (remoteModelsWorker_.joinable()) remoteModelsWorker_.join();
 }
 
@@ -2795,7 +2824,8 @@ bool ChatFrame::WriteProjectBrief(const std::string& cwd) {
         .apiKey = route.needsApiKey
                       ? Preferences::GetApiKey(route.provider).utf8_string()
                       : std::string(),
-        .deepseek = route.needsApiKey,
+        .deepseek = route.needsApiKey
+                    && route.provider == Preferences::Provider::DeepSeek,
         .claudeExe = route.claudeCli ? FindClaudeExecutable() : std::string(),
         .label = ModelLabelForId(route.model),
     };
@@ -2997,6 +3027,8 @@ void ChatFrame::RebuildModelChoice() {
     // concatenated, so a renamed model can't show up twice.
     for (const auto& id : DeepseekModels(remoteModels_))
         modelChoice_->Append(RemoteModelLabel(id));
+    for (const auto& m : MistralModels(remoteModels_))
+        modelChoice_->Append(wxString::FromUTF8(MistralModelLabel(m.id)));
     for (const auto& c : kClaudeModels) modelChoice_->Append(c.label);
 
     // currentModelIndex_ is the *desired* selection and may name a dynamic
@@ -3009,76 +3041,87 @@ void ChatFrame::RebuildModelChoice() {
 }
 
 void ChatFrame::FetchRemoteModelsAsync() {
-    // Serialize with any in-flight fetch (startup and settings-close can both
-    // fire). The request is short (5 s connect / 5 s idle), so joining here
-    // only blocks if a fetch is genuinely still running.
-    if (remoteModelsWorker_.joinable()) remoteModelsWorker_.join();
-
-    wxString key = Preferences::GetApiKey(Preferences::Provider::DeepSeek);
-    if (key.IsEmpty()) {
-        // No key: nothing to fetch. The hardcoded fallback list shows.
-        return;
+    // One fetch at a time (startup and settings-close can both fire). The
+    // requests are short (5 s connect / 5 s idle each) and a running fetch is
+    // cancelled, so joining here doesn't hold up the GUI.
+    if (remoteModelsWorker_.joinable()) {
+        remoteModelsCancel_.cancelled.store(true);
+        remoteModelsWorker_.join();
     }
 
-    std::string url = "https://api.deepseek.com/models";
-    std::string bearer = "Bearer " + std::string(key.utf8_str());
+    const std::string deepseekKey =
+        Preferences::GetApiKey(Preferences::Provider::DeepSeek).utf8_string();
+    const std::string mistralKey =
+        Preferences::GetApiKey(Preferences::Provider::Mistral).utf8_string();
+    // No key: nothing to fetch. The hardcoded fallback lists show.
+    if (deepseekKey.empty() && mistralKey.empty()) return;
+
     ChatFrame* self = this;
     WebCancelToken* token = &remoteModelsCancel_;
     token->cancelled.store(false);
-    remoteModelsWorker_ = std::thread([self, url, bearer, token]() {
-        WebRequestSpec spec;
-        spec.url = url;
-        spec.method = "GET";
-        spec.connectTimeoutSeconds = 5;
-        spec.idleTimeoutSeconds = 5;
-        spec.headers.push_back({"Authorization", bearer});
-        spec.headers.push_back({"Accept", "application/json"});
-        WebResponse resp = RequestSync(std::move(spec), token);
+    remoteModelsWorker_ = std::thread([self, deepseekKey, mistralKey, token]() {
+        auto get = [token](const std::string& url, const std::string& key) {
+            WebRequestSpec spec;
+            spec.url = url;
+            spec.method = "GET";
+            spec.connectTimeoutSeconds = 5;
+            spec.idleTimeoutSeconds = 5;
+            spec.headers.push_back({"Authorization", "Bearer " + key});
+            spec.headers.push_back({"Accept", "application/json"});
+            return RequestSync(std::move(spec), token);
+        };
 
-        std::vector<std::string> models;
-        bool ok = false;
-        if (resp.ok) {
-            try {
-                auto j = nlohmann::json::parse(resp.body);
-                for (const auto& m : j.value("data", nlohmann::json::array())) {
-                    if (!m.is_object()) continue;
-                    std::string id = m.value("id", std::string{});
-                    // Only remote DeepSeek chat models: skip vision models
-                    // (they're used internally by the image tool, not offered
-                    // as a chat model). This list REPLACES the hardcoded
-                    // DeepSeek fallback, so there is no dedup here.
-                    if (id.rfind("deepseek-", 0) == 0
-                        && id.find("vision") == std::string::npos) {
-                        models.push_back(std::move(id));
+        // Each list is set only by a successful fetch. On failure (HTTP
+        // error or unparseable body) it stays unset, and the last list
+        // fetched remains; if there is none, the hardcoded fallback shows.
+        std::optional<std::vector<std::string>> deepseek;
+        if (!deepseekKey.empty()) {
+            WebResponse resp = get("https://api.deepseek.com/models", deepseekKey);
+            if (resp.ok) {
+                try {
+                    std::vector<std::string> models;
+                    auto j = nlohmann::json::parse(resp.body);
+                    for (const auto& m : j.value("data", nlohmann::json::array())) {
+                        if (!m.is_object()) continue;
+                        std::string id = m.value("id", std::string{});
+                        // Only remote DeepSeek chat models: skip vision models
+                        // (they're used internally by the image tool, not
+                        // offered as a chat model). This list REPLACES the
+                        // hardcoded DeepSeek fallback, so there is no dedup.
+                        if (id.rfind("deepseek-", 0) == 0
+                            && id.find("vision") == std::string::npos) {
+                            models.push_back(std::move(id));
+                        }
                     }
+                    deepseek = std::move(models);
+                } catch (const std::exception&) {
+                    // Parse failure: the list stays unset.
                 }
-                ok = true;
-            } catch (const std::exception&) {
-                // Parse failure: ok stays false, fall through.
             }
         }
 
-        self->CallAfter([self, models = std::move(models), ok]() mutable {
+        std::optional<std::vector<MistralModel>> mistral;
+        if (!mistralKey.empty()) {
+            WebResponse resp = get(MistralModelsUrl(), mistralKey);
+            if (resp.ok) mistral = MistralCatalogModels(resp.body);
+        }
+
+        self->CallAfter([self, deepseek = std::move(deepseek),
+                         mistral = std::move(mistral)]() mutable {
             if (self->destroying_.load()) return;
-            // Replace remoteModels_ only on a successful fetch. On failure
-            // (HTTP error or unparseable body) leave it untouched so the last
-            // successfully-fetched list remains; if it's empty, the hardcoded
-            // fallback shows.
-            if (ok) self->OnRemoteModelsFetched(std::move(models));
+            if (deepseek) self->remoteModels_.deepseek = std::move(*deepseek);
+            if (mistral) self->remoteModels_.mistral = std::move(*mistral);
+            if (deepseek || mistral) self->RebuildModelChoice();
         });
     });
-}
-
-void ChatFrame::OnRemoteModelsFetched(std::vector<std::string> models) {
-    remoteModels_ = std::move(models);
-    RebuildModelChoice();
 }
 
 void ChatFrame::OnModelContextMenu(wxContextMenuEvent&) {
     wxMenu menu;
     wxMenuItem* refresh = menu.Append(ID_MODEL_REFRESH,
                                       wxString::FromUTF8("Refresh model list…"));
-    if (Preferences::GetApiKey(Preferences::Provider::DeepSeek).IsEmpty())
+    if (Preferences::GetApiKey(Preferences::Provider::DeepSeek).IsEmpty()
+        && Preferences::GetApiKey(Preferences::Provider::Mistral).IsEmpty())
         refresh->Enable(false);
     PopupMenu(&menu);
 }
@@ -4780,16 +4823,17 @@ void ChatFrame::DoSendActualRequest(Thread& t) {
     // DeepSeek we send it back verbatim, and turns that have none still get
     // the (empty) field, which the API also insists on. The repeated history
     // is served from DeepSeek's prefix cache, and compaction already counts
-    // reasoning when sizing the window. Other routes get it erased, as before.
+    // reasoning when sizing the window. Mistral wants it back as well, in
+    // its own shape (MistralWireMessages below), so it stays on the message
+    // until then. Other routes get it erased, as before.
     for (auto& m : messages) {
         if (m.is_object() && m.value("role", std::string{}) == "assistant") {
-            if (route.provider == Preferences::Provider::DeepSeek
-                && route.needsApiKey) {
+            if (!route.needsApiKey) {
+                m.erase("reasoning_content");
+            } else if (route.provider == Preferences::Provider::DeepSeek) {
                 if (!m.contains("reasoning_content")
                     || !m["reasoning_content"].is_string())
                     m["reasoning_content"] = "";
-            } else {
-                m.erase("reasoning_content");
             }
         }
     }
@@ -4878,6 +4922,12 @@ void ChatFrame::DoSendActualRequest(Thread& t) {
     if (avail < 8000) avail = 8000;
     if (maxTokens > avail) maxTokens = avail;
     t.requestMaxTokens = maxTokens;
+
+    // Mistral takes reasoning as part of `content` and refuses fields it
+    // doesn't know. Done last, after the size estimate above, which reads
+    // gritcode's own message shape.
+    if (route.provider == Preferences::Provider::Mistral && route.needsApiKey)
+        messages = MistralWireMessages(messages);
 
     nlohmann::json req;
     req["model"] = route.model;
@@ -4969,8 +5019,15 @@ void ChatFrame::OnStreamData(Thread& t, std::string_view chunk, bool streamEnded
                     break;
                 }
             }
-            if (delta.contains("content") && delta["content"].is_string()) {
-                std::string content = delta["content"].get<std::string>();
+            if (delta.contains("content")) {
+                // A string, or from Mistral while the model thinks a list of
+                // chunks holding the reasoning.
+                ContentParts parts = SplitContent(delta["content"]);
+                if (!parts.reasoning.empty()) {
+                    t.activeReasoning += parts.reasoning;
+                    UpdateLiveThinking(t);
+                }
+                std::string content = std::move(parts.text);
                 if (!content.empty()) {
                     // First non-reasoning byte of this round: emit the
                     // thinking block now so it lands before any content
@@ -4991,18 +5048,33 @@ void ChatFrame::OnStreamData(Thread& t, std::string_view chunk, bool streamEnded
                 // tool_calls and content.
                 EmitPendingThinking(t);
                 for (const auto& tc : delta["tool_calls"]) {
-                    int idx = tc.value("index", 0);
+                    if (!tc.is_object()) continue;
+                    const std::string id = StringField(tc, "id");
+                    // Which call this fragment belongs to: its `index`, or
+                    // from a provider that sends none (Mistral may deliver
+                    // each call whole) the call with its id, a new call for a
+                    // new id, and the latest call for a fragment without one.
+                    int idx = 0;
+                    if (tc.contains("index") && tc["index"].is_number_integer()) {
+                        idx = std::max(0, tc["index"].get<int>());
+                    } else {
+                        const int n = (int)t.activeToolCalls.size();
+                        idx = id.empty() ? std::max(0, n - 1) : n;
+                        for (int i = 0; i < n && !id.empty(); ++i)
+                            if (t.activeToolCalls[i].id == id) idx = i;
+                    }
                     if ((int)t.activeToolCalls.size() <= idx)
                         t.activeToolCalls.resize(idx + 1);
                     auto& cur = t.activeToolCalls[idx];
-                    if (tc.contains("id") && tc["id"].is_string())
-                        cur.id = tc["id"].get<std::string>();
+                    if (!id.empty()) cur.id = id;
                     if (tc.contains("function") && tc["function"].is_object()) {
                         const auto& fn = tc["function"];
                         if (fn.contains("name") && fn["name"].is_string())
                             cur.name = fn["name"].get<std::string>();
                         if (fn.contains("arguments") && fn["arguments"].is_string())
                             cur.args += fn["arguments"].get<std::string>();
+                        else if (fn.contains("arguments") && fn["arguments"].is_object())
+                            cur.args = fn["arguments"].dump();
                     }
                 }
             }
@@ -5052,10 +5124,12 @@ void ChatFrame::OnStreamDone(Thread& t, WebResponse resp) {
         if (resp.status == 400 && !t.overflowRetried) {
             std::string errBody =
                 ExtractErrorBody(t).ToStdString(wxConvUTF8);
+            // Mistral's "prompt too long" is error code 3059.
             bool isOverflow =
-                errBody.find("context") != std::string::npos
-                && (errBody.find("token") != std::string::npos
-                    || errBody.find("maximum") != std::string::npos);
+                (errBody.find("context") != std::string::npos
+                 && (errBody.find("token") != std::string::npos
+                     || errBody.find("maximum") != std::string::npos))
+                || errBody.find("(code 3059)") != std::string::npos;
             if (isOverflow && ForceCompactForOverflow(t)) {
                 t.overflowRetried = true;
                 return;
@@ -5102,6 +5176,9 @@ wxString ChatFrame::ExtractErrorBody(const Thread& t) {
             }
             if (err.is_string()) return wxString::FromUTF8(err.get<std::string>());
         }
+        // Mistral: {"message": ...} or {"detail": ...}.
+        if (std::string msg = MistralErrorMessage(j); !msg.empty())
+            return wxString::FromUTF8(msg);
     } catch (...) {}
     // Fall back to the raw body, capped so we don't dump megabytes.
     std::string body = t.sseBuf;
@@ -5528,8 +5605,8 @@ void ChatFrame::ShowTurnFailure(Thread& t, Block notice, bool promptRolledBack) 
 Block ChatFrame::FreeModelStallNotice() {
     wxString text =
         "The free model stopped responding. Free models can lose their "
-        "connection from time to time. For a reliable experience, set up "
-        "DeepSeek, or just retry. ";
+        "connection from time to time. For a reliable experience, add a "
+        "DeepSeek or Mistral API key, or just retry. ";
     wxString linkText = "Open Settings";
 
     Block b;
@@ -6018,9 +6095,9 @@ void ChatFrame::OnSummaryStreamData(Thread& t, std::string_view chunk, bool stre
             const auto& choice = j["choices"][0];
             if (!choice.contains("delta")) continue;
             const auto& delta = choice["delta"];
-            if (delta.contains("content") && delta["content"].is_string()) {
-                t.summaryText += delta["content"].get<std::string>();
-            }
+            // The text only: a thinking model's reasoning isn't the summary.
+            if (delta.contains("content"))
+                t.summaryText += SplitContent(delta["content"]).text;
         } catch (...) {
             // Tolerate keepalives / partial JSON / malformed events.
         }

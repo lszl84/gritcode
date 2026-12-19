@@ -1,4 +1,5 @@
 #include "project_brief.h"
+#include "mistral.h"
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <filesystem>
@@ -62,19 +63,20 @@ std::string DeltaText(const std::string& payload) {
     try {
         const auto j = nlohmann::json::parse(payload);
         const auto& delta = j.at("choices").at(0).at("delta");
-        if (delta.contains("content") && delta["content"].is_string())
-            return delta["content"].get<std::string>();
+        // The text only: a thinking model's reasoning isn't the brief.
+        if (delta.contains("content")) return SplitContent(delta["content"]).text;
     } catch (...) {
         // [DONE], keepalives and other shapes carry no text.
     }
     return std::string();
 }
 
-// The message of a JSON error body ({"error": {"message": ...}}), else the
-// body itself, shortened.
+// The message of a JSON error body ({"error": {"message": ...}}, or
+// Mistral's shapes), else the body itself, shortened.
 std::string ErrorDetail(const std::string& body) {
     try {
         const auto j = nlohmann::json::parse(body);
+        if (std::string msg = MistralErrorMessage(j); !msg.empty()) return msg;
         const auto& err = j.at("error");
         if (err.is_string()) return err.get<std::string>();
         return err.at("message").get<std::string>();

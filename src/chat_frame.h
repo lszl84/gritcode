@@ -18,6 +18,7 @@
 #include "md_parser.h"
 #include "mcp_server.h"
 #include "memory.h"
+#include "mistral.h"
 #include "project_brief.h"
 #include "session_store.h"
 #include "streaming_web_request.h"
@@ -35,6 +36,13 @@
 #include <vector>
 
 class DebugWindow;
+
+// The model lists fetched from the providers (GET /models). An empty list
+// hasn't been fetched, and that provider's fallback list is used instead.
+struct RemoteModels {
+    std::vector<std::string> deepseek;
+    std::vector<MistralModel> mistral;
+};
 
 class ChatFrame : public wxFrame {
 public:
@@ -314,14 +322,14 @@ private:
     MemoryDB memory_;
 
     // Selected model index (not the dropdown row; see RouteForIndex). 0 is
-    // Kilo Free, indices >= 1 map into remoteModels_ (the DeepSeek model
-    // list), and the Claude entries have their own fixed indices.
-    // remoteModels_ is the live GET /models result when available, otherwise
-    // empty — and an empty list means the dropdown uses the hardcoded
-    // DeepSeek fallback instead. The live list and fallback are never shown
-    // together.
+    // Kilo Free, indices >= 1 map into remoteModels_.deepseek, and the Claude
+    // and Mistral entries have their own index ranges. Each remoteModels_
+    // list is that provider's live GET /models result when available,
+    // otherwise empty — and an empty list means the dropdown uses the
+    // provider's hardcoded fallback instead. A live list and its fallback
+    // are never shown together.
     int currentModelIndex_ = 0;
-    std::vector<std::string> remoteModels_;
+    RemoteModels remoteModels_;
 
     // Play-button runs, one per folder, each on its own worker, so a
     // long-running dev server blocks neither tool dispatch nor another
@@ -340,9 +348,9 @@ private:
     // destructor joins it before the frame goes away.
     std::thread persistWorker_;
 
-    // Remote DeepSeek model discovery (GET https://api.deepseek.com/models).
-    // Owned (not detached) so the destructor can join it; results are applied
-    // on the GUI thread via CallAfter.
+    // Remote model discovery (GET /models at DeepSeek and at Mistral). Owned
+    // (not detached) so the destructor can join it; results are applied on
+    // the GUI thread via CallAfter.
     std::thread remoteModelsWorker_;
     WebCancelToken remoteModelsCancel_;
 
@@ -397,13 +405,14 @@ private:
     void OnSessionChoice(wxCommandEvent&);
     void OnModelChoice(wxCommandEvent&);
     void OnModelContextMenu(wxContextMenuEvent&);
-    // Rebuild the model dropdown: Kilo Free plus the DeepSeek list
-    // (live remoteModels_ when present, hardcoded fallback otherwise).
+    // Rebuild the model dropdown: Kilo Free, the DeepSeek and Mistral lists
+    // (live remoteModels_ when present, hardcoded fallback otherwise), then
+    // Claude.
     void RebuildModelChoice();
-    // Fetch the DeepSeek model catalog (GET /models) on a worker thread and
-    // merge new model ids into the dropdown. No-op without an API key.
+    // Fetch the DeepSeek and Mistral model catalogs (GET /models) on a
+    // worker thread and put them in the dropdown. Skips a provider without
+    // an API key.
     void FetchRemoteModelsAsync();
-    void OnRemoteModelsFetched(std::vector<std::string> models);
     void OnSettings(wxCommandEvent&);
     void OnCanvasLink(wxCommandEvent& e);
     void OnPlay(wxCommandEvent&);
@@ -760,7 +769,7 @@ private:
     // the thread (with the prompt when it was rolled back) until viewed.
     void ShowTurnFailure(Thread& t, Block notice, bool promptRolledBack);
     // Inline notice for when the no-key free model stalls: explains it's the
-    // free tier, recommends DeepSeek, and links to Settings.
+    // free tier, recommends an API key, and links to Settings.
     static Block FreeModelStallNotice();
     // Append a thinking block to the canvas. Always starts collapsed.
     // Empty text is a no-op (a model can advertise reasoning_content but

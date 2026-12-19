@@ -243,6 +243,7 @@ set(SRCS
     src/mcp_server.cpp
     src/mcp_stdio.cpp
     src/memory.cpp
+    src/mistral.cpp
     src/session_store.cpp
     src/image_store.cpp
     src/syntax.cpp
@@ -500,7 +501,7 @@ else()
  size of Electron-based alternatives like OpenCode, Claude Code,
  and Codex.
  .
- Supports DeepSeek V4 and free models via the Kilo Gateway.")
+ Supports DeepSeek V4, Mistral 5 and free models via the Kilo Gateway.")
 
     # --- DEB control extras ---
     # Generate a minimal changelog at configure time.

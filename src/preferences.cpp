@@ -26,14 +26,37 @@ const char* kLeftThreadsKey   = "/UI/LeftPaneThreads";
 const char* kReasoningEffortKey = "/DeepSeek/ReasoningEffort";
 const char* kClaudeEffortKey  = "/Claude/Effort";
 
-// wxFileConfig key for the plaintext API-key fallback.
-const char* kApiKeyPlaintext  = "/ApiKey/DeepSeek";
+// The first Mistral model's index (kMistralIndexBase in chat_frame.cpp).
+constexpr int kFirstMistralModel = 200;
+
+// wxFileConfig key for a provider's plaintext API-key fallback.
+const char* PlaintextKeyFor(Preferences::Provider p) {
+    switch (p) {
+    case Preferences::Provider::DeepSeek: return "/ApiKey/DeepSeek";
+    case Preferences::Provider::Mistral:  return "/ApiKey/Mistral";
+    }
+    return "/ApiKey/Unknown";
+}
 
 wxString ServiceFor(Preferences::Provider p) {
     switch (p) {
     case Preferences::Provider::DeepSeek: return kServicePrefix + "deepseek";
+    case Preferences::Provider::Mistral:  return kServicePrefix + "mistral";
     }
     return kServicePrefix + "unknown";
+}
+
+// Test/dev hook for headless instances with no keyring (the hidden test
+// launcher gives them a private D-Bus): a key from the environment, never
+// stored.
+const char* EnvKeyFor(Preferences::Provider p) {
+    const char* name = nullptr;
+    switch (p) {
+    case Preferences::Provider::DeepSeek: name = "GRIT_DEEPSEEK_API_KEY"; break;
+    case Preferences::Provider::Mistral:  name = "GRIT_MISTRAL_API_KEY"; break;
+    }
+    const char* key = name ? std::getenv(name) : nullptr;
+    return key && *key ? key : nullptr;
 }
 
 #if !wxUSE_SECRETSTORE
@@ -100,6 +123,7 @@ int Preferences::GetLastModelIndex() {
     if (!explicitChoice) {
         // User never changed the dropdown — pick the best available model.
         if (HasApiKey(Provider::DeepSeek)) return 2;  // DeepSeek Pro
+        if (HasApiKey(Provider::Mistral)) return kFirstMistralModel;
         return 0;  // Kilo Free (no key, only option that works)
     }
 
@@ -147,12 +171,7 @@ void Preferences::SetEnableGritHistory(bool enabled) {
 // ---- OS keyring (wxSecretStore / libsecret) ----
 
 wxString Preferences::GetApiKey(Provider p) {
-    // Test/dev hook for headless instances with no keyring (the hidden test
-    // launcher gives them a private D-Bus): a key from the environment,
-    // never stored.
-    if (const char* key = std::getenv("GRIT_DEEPSEEK_API_KEY");
-        key && *key && p == Provider::DeepSeek)
-        return wxString::FromUTF8(key);
+    if (const char* key = EnvKeyFor(p)) return wxString::FromUTF8(key);
 #if wxUSE_SECRETSTORE
     wxSecretStore store = wxSecretStore::GetDefault();
     if (!store.IsOk()) return wxString();
@@ -310,9 +329,9 @@ bool Preferences::SetApiKeyPlaintext(Provider p, const wxString& key) {
     if (!cfg) return false;
 
     if (key.IsEmpty()) {
-        cfg->DeleteEntry(kApiKeyPlaintext);
+        cfg->DeleteEntry(PlaintextKeyFor(p));
     } else {
-        cfg->Write(kApiKeyPlaintext, key);
+        cfg->Write(PlaintextKeyFor(p), key);
     }
     cfg->Flush();
     return true;
@@ -321,5 +340,5 @@ bool Preferences::SetApiKeyPlaintext(Provider p, const wxString& key) {
 wxString Preferences::GetApiKeyPlaintext(Provider p) {
     auto* cfg = wxConfigBase::Get();
     if (!cfg) return wxString();
-    return cfg->Read(kApiKeyPlaintext, wxString());
+    return cfg->Read(PlaintextKeyFor(p), wxString());
 }

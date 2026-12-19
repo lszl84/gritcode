@@ -46,29 +46,9 @@ SettingsDialog::SettingsDialog(wxWindow* parent)
     heading->SetFont(hf);
     outer->Add(heading, 0, wxLEFT | wxRIGHT | wxTOP, 12);
 
-    auto* keyLabel = new wxStaticText(this, wxID_ANY, "API key:");
-    outer->Add(keyLabel, 0, wxLEFT | wxRIGHT | wxTOP, 12);
-
-    auto* keyRow = new wxBoxSizer(wxHORIZONTAL);
-    // Pre-fill with the existing key so the user can see they have one set
-    // (masked) and can edit it.  Show toggle reveals plaintext.
-    wxString existing = Preferences::GetApiKey(Preferences::Provider::DeepSeek);
-    if (existing.IsEmpty()) {
-        existing = Preferences::GetApiKeyPlaintext(
-            Preferences::Provider::DeepSeek);
-    }
-    keyCtrl_ = new wxTextCtrl(this, wxID_ANY, existing,
-                              wxDefaultPosition, FromDIP(wxSize(380, -1)),
-                              wxTE_PASSWORD);
-    showCb_ = new wxCheckBox(this, wxID_ANY, "Show");
-    keyRow->Add(keyCtrl_, 1, wxALIGN_CENTER_VERTICAL);
-    keyRow->Add(showCb_, 0, wxALIGN_CENTER_VERTICAL | wxLEFT, 8);
-    outer->Add(keyRow, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, 12);
-
-    auto* link = new wxHyperlinkCtrl(this, wxID_ANY,
-        "Get an API key at platform.deepseek.com",
-        "https://platform.deepseek.com/");
-    outer->Add(link, 0, wxLEFT | wxRIGHT | wxTOP, 12);
+    AddKeyField(outer, Preferences::Provider::DeepSeek,
+                "Get an API key at platform.deepseek.com",
+                "https://platform.deepseek.com/");
 
     // Snapshot the keyring health so the hint is consistent for the
     // lifetime of this dialog instance (even if the daemon state changes
@@ -87,7 +67,7 @@ SettingsDialog::SettingsDialog(wxWindow* parent)
             "Keys will be stored in the application settings file\n"
             "(~/.gritcode/gritcode.conf) in plaintext.");
     } else {
-        hint_->SetLabel("Stored securely in your system keyring.");
+        hint_->SetLabel("API keys are stored securely in your system keyring.");
     }
     outer->Add(hint_, 0, wxLEFT | wxRIGHT | wxTOP, 12);
 
@@ -108,6 +88,15 @@ SettingsDialog::SettingsDialog(wxWindow* parent)
     effortRow->Add(effortLabel, 0, wxALIGN_CENTER_VERTICAL);
     effortRow->Add(effortChoice_, 0, wxALIGN_CENTER_VERTICAL | wxLEFT, 8);
     outer->Add(effortRow, 0, wxLEFT | wxRIGHT | wxTOP, 12);
+
+    // ---- Mistral section ----
+    auto* mistralHeading = new wxStaticText(this, wxID_ANY, "Mistral");
+    mistralHeading->SetFont(hf);
+    outer->Add(mistralHeading, 0, wxLEFT | wxRIGHT | wxTOP, 12);
+
+    AddKeyField(outer, Preferences::Provider::Mistral,
+                "Get an API key at console.mistral.ai",
+                "https://console.mistral.ai/api-keys");
 
     // ---- Claude section ----
     auto* claudeHeading = new wxStaticText(this, wxID_ANY, "Claude");
@@ -188,9 +177,40 @@ SettingsDialog::SettingsDialog(wxWindow* parent)
     SetMinSize(GetSize());
 
     Bind(wxEVT_BUTTON, &SettingsDialog::OnSave, this, wxID_OK);
-    showCb_->Bind(wxEVT_CHECKBOX, &SettingsDialog::OnToggleShow, this);
+    // By index: keyFields_ is complete, and ToggleShow replaces a field's
+    // control.
+    for (size_t i = 0; i < keyFields_.size(); ++i) {
+        keyFields_[i].show->Bind(wxEVT_CHECKBOX, [this, i](wxCommandEvent&) {
+            ToggleShow(keyFields_[i]);
+        });
+    }
 
     StartClaudeProbe();
+}
+
+void SettingsDialog::AddKeyField(wxSizer* outer, Preferences::Provider provider,
+                                 const wxString& linkLabel, const wxString& linkUrl) {
+    auto* keyLabel = new wxStaticText(this, wxID_ANY, "API key:");
+    outer->Add(keyLabel, 0, wxLEFT | wxRIGHT | wxTOP, 12);
+
+    auto* keyRow = new wxBoxSizer(wxHORIZONTAL);
+    // Pre-fill with the existing key so the user can see they have one set
+    // (masked) and can edit it.  Show toggle reveals plaintext.
+    wxString existing = Preferences::GetApiKey(provider);
+    if (existing.IsEmpty()) existing = Preferences::GetApiKeyPlaintext(provider);
+    KeyField field{provider};
+    field.hadKey = !existing.IsEmpty();
+    field.ctrl = new wxTextCtrl(this, wxID_ANY, existing,
+                                wxDefaultPosition, FromDIP(wxSize(380, -1)),
+                                wxTE_PASSWORD);
+    field.show = new wxCheckBox(this, wxID_ANY, "Show");
+    keyRow->Add(field.ctrl, 1, wxALIGN_CENTER_VERTICAL);
+    keyRow->Add(field.show, 0, wxALIGN_CENTER_VERTICAL | wxLEFT, 8);
+    outer->Add(keyRow, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, 12);
+    keyFields_.push_back(field);
+
+    auto* link = new wxHyperlinkCtrl(this, wxID_ANY, linkLabel, linkUrl);
+    outer->Add(link, 0, wxLEFT | wxRIGHT | wxTOP, 12);
 }
 
 SettingsDialog::~SettingsDialog() {
@@ -239,30 +259,43 @@ void SettingsDialog::OnClaudeProbed(const std::string& exe,
     Layout();
 }
 
-void SettingsDialog::OnToggleShow(wxCommandEvent&) {
+void SettingsDialog::ToggleShow(KeyField& field) {
     // wx 3.2 doesn't have a runtime toggle for wxTE_PASSWORD; recreate the
     // control with the new style and copy the value across.
-    wxString cur = keyCtrl_->GetValue();
+    wxString cur = field.ctrl->GetValue();
     long style = wxTE_PROCESS_ENTER;
-    if (!showCb_->IsChecked()) style |= wxTE_PASSWORD;
+    if (!field.show->IsChecked()) style |= wxTE_PASSWORD;
 
-    auto* sizer = keyCtrl_->GetContainingSizer();
+    auto* sizer = field.ctrl->GetContainingSizer();
     auto* newCtrl = new wxTextCtrl(this, wxID_ANY, cur,
-                                   wxDefaultPosition, keyCtrl_->GetSize(),
+                                   wxDefaultPosition, field.ctrl->GetSize(),
                                    style);
-    sizer->Replace(keyCtrl_, newCtrl);
-    keyCtrl_->Destroy();
-    keyCtrl_ = newCtrl;
+    // Keep the tab order: the field comes before its Show toggle.
+    newCtrl->MoveBeforeInTabOrder(field.show);
+    sizer->Replace(field.ctrl, newCtrl);
+    field.ctrl->Destroy();
+    field.ctrl = newCtrl;
     Layout();
 }
 
 void SettingsDialog::OnSave(wxCommandEvent& evt) {
-    wxString key = keyCtrl_->GetValue();
-    key.Trim().Trim(false);
+    // What to store: every provider's key, except one that was empty and
+    // still is, so a provider the user doesn't use never touches the keyring.
+    struct Change {
+        Preferences::Provider provider;
+        wxString key;
+    };
+    std::vector<Change> changes;
+    bool anyKey = false;
+    for (const KeyField& field : keyFields_) {
+        wxString key = field.ctrl->GetValue();
+        key.Trim().Trim(false);
+        if (key.IsEmpty() && !field.hadKey) continue;
+        anyKey = anyKey || !key.IsEmpty();
+        changes.push_back({field.provider, key});
+    }
 
-    auto provider = Preferences::Provider::DeepSeek;
-
-    if (keyringWasBroken_ && !key.IsEmpty()) {
+    if (keyringWasBroken_ && anyKey) {
         // The keyring daemon is in the known broken-first-launch state.
         // Warn the user and offer to store in plaintext instead.
         int answer = wxMessageBox(
@@ -271,10 +304,10 @@ void SettingsDialog::OnSave(wxCommandEvent& evt) {
             "install -\n"
             "the first login doesn't unlock the keyring, and the unlock "
             "prompt never appears.\n\n"
-            "A system reboot fixes it, but until then the API key cannot "
+            "A system reboot fixes it, but until then API keys cannot "
             "be stored\n"
             "in the keyring.\n\n"
-            "Store the key in gritcode's settings file as plaintext instead?\n"
+            "Store them in gritcode's settings file as plaintext instead?\n"
             "(~/.gritcode/gritcode.conf)\n\n"
             "Alternatively, cancel and reboot your system to clear the issue "
             "at\n"
@@ -282,23 +315,27 @@ void SettingsDialog::OnSave(wxCommandEvent& evt) {
             "Keyring not available",
             wxYES_NO | wxICON_WARNING, this);
         if (answer != wxYES) return;  // keep dialog open
+    }
 
-        // User accepted the plaintext fallback.
-        if (!Preferences::SetApiKeyPlaintext(provider, key)) {
-            wxMessageBox(
-                "Could not write the API key to the settings file.",
-                "gritcode", wxOK | wxICON_ERROR, this);
-            return;
+    for (const Change& c : changes) {
+        if (keyringWasBroken_ && !c.key.IsEmpty()) {
+            // User accepted the plaintext fallback.
+            if (!Preferences::SetApiKeyPlaintext(c.provider, c.key)) {
+                wxMessageBox(
+                    "Could not write the API key to the settings file.",
+                    "gritcode", wxOK | wxICON_ERROR, this);
+                return;
+            }
+            // Update the hint to reflect where the keys are now stored.
+            hint_->SetLabel("Stored in application settings (plaintext).");
+            continue;
         }
-        // Update the hint to reflect where the key is now stored.
-        hint_->SetLabel("Stored in application settings (plaintext).");
-    } else {
         // Normal path: store in the OS keyring.
-        if (!Preferences::SetApiKey(provider, key)) {
-            if (key.IsEmpty()) {
+        if (!Preferences::SetApiKey(c.provider, c.key)) {
+            if (c.key.IsEmpty()) {
                 // Deleting the key - also clear any plaintext copy so
                 // HasApiKey is consistent.
-                Preferences::SetApiKeyPlaintext(provider, wxString());
+                Preferences::SetApiKeyPlaintext(c.provider, wxString());
             }
             wxMessageBox(
                 "Could not save the API key to the system keyring.\n\n"
@@ -309,7 +346,7 @@ void SettingsDialog::OnSave(wxCommandEvent& evt) {
         }
         // Also clear any stale plaintext copy so the keyring is the
         // single source of truth.
-        Preferences::SetApiKeyPlaintext(provider, wxString());
+        Preferences::SetApiKeyPlaintext(c.provider, wxString());
     }
 
     // Persist the Grit History tools toggle and the reasoning efforts.

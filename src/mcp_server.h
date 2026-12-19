@@ -64,14 +64,16 @@ struct MCPCallbacks {
     std::function<nlohmann::json(const std::string&)> newThread;
     std::function<nlohmann::json(const std::string&)> selectThread;
 
-    // Set the active model by dropdown index (0=Kilo Free, 1=DeepSeek
-    // Flash, 2=DeepSeek Pro). Persists via wxConfig. Returns {ok, modelIndex}.
+    // Set the active model by dropdown index (0=Kilo Free, then the
+    // DeepSeek, Mistral and Claude models; getPreferences lists the rows).
+    // Persists via wxConfig. Returns {ok, modelIndex}.
     // Test hook for driving the provider switch programmatically.
     std::function<nlohmann::json(int)> setModel;
 
-    // Returns {modelIndex, hasDeepseekKey} — non-secret preferences snapshot
-    // useful for verifying persistence and key-presence in tests. The actual
-    // key value is never returned over MCP.
+    // Returns {modelIndex, models, hasDeepseekKey, hasMistralKey,
+    // enableGritHistory} — non-secret preferences snapshot useful for
+    // verifying persistence and key-presence in tests. The actual key values
+    // are never returned over MCP.
     std::function<nlohmann::json()> getPreferences;
 
     // Test-only selection drivers. Let MCP-driven tests exercise the same

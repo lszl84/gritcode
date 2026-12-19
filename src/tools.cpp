@@ -1,6 +1,7 @@
 #include "tools.h"
 #include "format_u8.h"
 #include "memory.h"
+#include "mistral.h"
 #include "preferences.h"
 #include "run_config_store.h"
 #include "streaming_web_request.h"
@@ -775,17 +776,28 @@ std::string ToolAskVision(const nlohmann::json& args, const std::string& cwd) {
         return "Error: unsupported image format (use png, jpg, gif, or webp): "
                + path;
 
+    // DeepSeek's vision model when there is a DeepSeek key, otherwise a
+    // Mistral model (its chat models take images).
+    std::string url = "https://api.deepseek.com/chat/completions";
+    std::string model = "deepseek-v4-flash-vision-exp";
     std::string key =
         Preferences::GetApiKey(Preferences::Provider::DeepSeek)
             .ToStdString(wxConvUTF8);
+    if (key.empty()) {
+        url = MistralChatUrl();
+        model = kMistralVisionModel;
+        key = Preferences::GetApiKey(Preferences::Provider::Mistral)
+                  .ToStdString(wxConvUTF8);
+    }
     if (key.empty())
-        return "Error: no DeepSeek API key configured (Settings). Vision "
-               "requires a DeepSeek key and is not available on the free tier.";
+        return "Error: no DeepSeek or Mistral API key configured (Settings). "
+               "Vision requires one of them and is not available on the free "
+               "tier.";
 
     std::string dataUrl = "data:" + mime + ";base64," + Base64Encode(bytes);
 
     nlohmann::json req;
-    req["model"] = "deepseek-v4-flash-vision-exp";
+    req["model"] = model;
     req["messages"] = nlohmann::json::array();
     req["messages"].push_back({
         {"role", "user"},
@@ -797,7 +809,7 @@ std::string ToolAskVision(const nlohmann::json& args, const std::string& cwd) {
     req["max_tokens"] = 4096;
 
     WebRequestSpec spec;
-    spec.url = "https://api.deepseek.com/chat/completions";
+    spec.url = url;
     spec.method = "POST";
     spec.body = req.dump();
     spec.bodyContentType = "application/json";
@@ -817,10 +829,13 @@ std::string ToolAskVision(const nlohmann::json& args, const std::string& cwd) {
         if (j.contains("choices") && j["choices"].is_array()
             && !j["choices"].empty()) {
             const auto& msg = j["choices"][0]["message"];
-            if (msg.contains("content") && msg["content"].is_string())
-                return CapOutput(msg["content"].get<std::string>());
+            // A string, or a chunk list from a Mistral model that thinks.
+            if (msg.contains("content")
+                && (msg["content"].is_string() || msg["content"].is_array()))
+                return CapOutput(SplitContent(msg["content"]).text);
         }
         if (j.contains("error")) return "Error: " + j["error"].dump();
+        if (std::string m = MistralErrorMessage(j); !m.empty()) return "Error: " + m;
         std::string detail = r.body;
         if (detail.size() > 300) detail.resize(300);
         return "Error: unexpected vision response: " + detail;
@@ -1032,8 +1047,8 @@ nlohmann::json GetToolDefinitions(bool includeGritHistory, bool subagent) {
 
     tools.push_back(ToolDef(
         "ask_vision",
-        "Analyze a local image (screenshot, chart, photo, etc.) using the "
-        "DeepSeek vision model and return a textual description. Use this to "
+        "Analyze a local image (screenshot, chart, photo, etc.) using a "
+        "vision model and return a textual description. Use this to "
         "read text or understand visual content the user refers to by path. "
         "Pass a specific question to focus the analysis; omit it for an "
         "exhaustive verbatim transcription.",
