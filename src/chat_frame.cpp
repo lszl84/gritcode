@@ -987,11 +987,12 @@ wxIconBundle LoadAppIcon() {
     wxString path = wxStandardPaths::Get().GetResourcesDir()
                     + "/../../icons/hicolor/scalable/apps/gritcode.svg";
     wxFileName fn(path);
-    fn.Normalize(wxPATH_NORM_ALL);
+    // Only what the ".." needs: wxPATH_NORM_ALL is deprecated in wx 3.4.
+    fn.Normalize(wxPATH_NORM_DOTS | wxPATH_NORM_ABSOLUTE);
     if (!fn.FileExists()) {
         // Dev fallback: source-tree packaging directory.
         fn.Assign(wxString(GRITCODE_ASSETS_DIR) + "/../packaging/gritcode.svg");
-        fn.Normalize(wxPATH_NORM_ALL);
+        fn.Normalize(wxPATH_NORM_DOTS | wxPATH_NORM_ABSOLUTE);
     }
     if (fn.FileExists()) {
         wxBitmapBundle bb = wxBitmapBundle::FromSVGFile(fn.GetFullPath(), wxSize(64, 64));

@@ -30,4 +30,14 @@ build() {
 package() {
   cd "$pkgname-$pkgver"
   DESTDIR="$pkgdir" cmake --install build
+
+  # The binary links wxWidgets by release series (libwx_gtk3u_core-3.4.so.0),
+  # so it only starts with the series it was built against. Depend on that
+  # series: pacman then refuses a wxwidgets-gtk3 upgrade to the next one (and
+  # names gritcode) instead of leaving a gritcode that cannot find its
+  # libraries, as happened to the 3.2 builds when Arch moved to 3.4.
+  local series next
+  series=$(wx-config --release)
+  next="${series%.*}.$(( ${series#*.} + 1 ))"
+  depends+=("wxwidgets-gtk3>=$series" "wxwidgets-gtk3<$next")
 }

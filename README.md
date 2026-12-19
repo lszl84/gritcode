@@ -61,7 +61,7 @@ cmake --build --preset release
 open ./build/gritcode.app
 ```
 
-On other Linux distributions, install the equivalent development packages for wxWidgets 3.2 (GTK 3), GTK 3, libcurl, SQLite and libsecret. On macOS, wxWidgets is built statically from source, so the `.app` has no Homebrew dependencies.
+On other Linux distributions, install the equivalent development packages for wxWidgets 3.2 or later (GTK 3), GTK 3, libcurl, SQLite and libsecret. On macOS, wxWidgets is built statically from source, so the `.app` has no Homebrew dependencies.
 
 ## API keys
 
