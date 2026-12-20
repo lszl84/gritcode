@@ -1,6 +1,6 @@
 # Gritcode
 
-**The AI coding agent that fits in 10 MB.** A native desktop agent harness for DeepSeek V4, written in C++20 with wxWidgets. There's no Electron and no browser tab.
+**The AI coding agent that fits in 16 MB.** A native desktop agent harness for DeepSeek V4, written in C++20 with wxWidgets. There's no Electron and no browser tab.
 
 **[gritcode.ai](https://gritcode.ai)** · [Download](https://github.com/lszl84/gritcode/releases/latest) · [Features](https://gritcode.ai/features/) · [Compare](https://gritcode.ai/compare/) · [♥ Sponsor](https://gritcode.ai/sponsor/)
 
@@ -14,8 +14,9 @@ Runs [DeepSeek](https://platform.deepseek.com/) V4 Pro and V4.1 Flash or [Mistra
 |---|---|---|
 | macOS | `.dmg` (signed) | macOS 14 or later, Apple Silicon |
 | Linux | `.deb` | Ubuntu 24.04 or later / Debian (built on Ubuntu 24.04) |
+| Arch Linux / Omarchy | `.pkg.tar.zst` | x86_64; install with `sudo pacman -U` |
 
-Get both from the [latest release](https://github.com/lszl84/gritcode/releases/latest). On other distributions, [build from source](#build-from-source).
+Get them from the [latest release](https://github.com/lszl84/gritcode/releases/latest). On other distributions, [build from source](#build-from-source).
 
 ## Features
 
@@ -36,10 +37,10 @@ Get both from the [latest release](https://github.com/lszl84/gritcode/releases/l
 
 | | Gritcode | OpenCode (TUI) | Claude desktop | Cursor |
 |---|---|---|---|---|
-| App size on disk | **10.5 MB** | 143 MB | 892 MB | 1.36 GB |
+| App size on disk | **15.7 MB** | 143 MB | 892 MB | 1.36 GB |
 | RAM at rest | **58 MB** | 383 MB | ~1.8 GB | ~1.6 GB |
 
-<sub>Measured on an Apple Silicon Mac on 14 Sep 2026 (OpenCode 1.18.30). RAM is the macOS physical memory footprint summed over each app's processes, while idle. More at [gritcode.ai/compare](https://gritcode.ai/compare/).</sub>
+<sub>Measured on an Apple Silicon Mac on 14 Sep 2026 (OpenCode 1.18.30); Gritcode's app size was measured again on 20 Dec 2026 (v0.7.1). RAM is the macOS physical memory footprint summed over each app's processes, while idle. More at [gritcode.ai/compare](https://gritcode.ai/compare/).</sub>
 
 ## Build from source
 
