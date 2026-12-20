@@ -98,6 +98,15 @@ SettingsDialog::SettingsDialog(wxWindow* parent)
                 "Get an API key at console.mistral.ai",
                 "https://console.mistral.ai/api-keys");
 
+    mistralEuCb_ = new wxCheckBox(this, wxID_ANY, "Use Mistral's EU endpoint");
+    mistralEuCb_->SetValue(Preferences::GetMistralEuEndpoint());
+    mistralEuCb_->SetToolTip(
+        "Sends Mistral requests to api.eu.mistral.ai, which runs the model in "
+        "data centres in EU and EFTA countries. Mistral bills this endpoint "
+        "10% more and serves only the models hosted there. When off, requests "
+        "go to the global endpoint, where Mistral commits to no location.");
+    outer->Add(mistralEuCb_, 0, wxLEFT | wxRIGHT | wxTOP, 12);
+
     // ---- Claude section ----
     auto* claudeHeading = new wxStaticText(this, wxID_ANY, "Claude");
     wxFont chf = claudeHeading->GetFont();
@@ -349,8 +358,10 @@ void SettingsDialog::OnSave(wxCommandEvent& evt) {
         Preferences::SetApiKeyPlaintext(c.provider, wxString());
     }
 
-    // Persist the Grit History tools toggle and the reasoning efforts.
+    // Persist the Grit History tools toggle, Mistral's endpoint and the
+    // reasoning efforts.
     Preferences::SetEnableGritHistory(gritHistoryCb_->IsChecked());
+    Preferences::SetMistralEuEndpoint(mistralEuCb_->IsChecked());
     Preferences::SetReasoningEffort(
         effortChoice_->GetSelection() == 1 ? "max" : "high");
     int ce = claudeEffortChoice_->GetSelection();

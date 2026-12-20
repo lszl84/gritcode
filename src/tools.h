@@ -28,6 +28,12 @@ struct ToolCancelToken {
     std::atomic<int> activePgid{0};
 };
 
+// Where ask_vision may send an image. Filled in on the GUI thread, from the
+// Settings, before the worker that runs the tools starts.
+struct VisionRoute {
+    bool mistralEu = false;  // Mistral's EU endpoint rather than the global one
+};
+
 // Dispatches a tool by name with parsed JSON arguments. Returns the textual
 // result (already capped to ~30 KB) that should be sent back to the model as
 // the content of a `role: tool` message. Always returns a non-empty string;
@@ -43,13 +49,15 @@ struct ToolCancelToken {
 // against it and bash runs there (the process cwd is never used); it is also
 // the folder of grit_history_search's scope "folder". `threadId` (the
 // calling thread, or empty) is left out of grit_history_search results.
+// `vision` is where ask_vision sends its image.
 std::string DispatchTool(const std::string& name,
                          const nlohmann::json& args,
                          ToolCancelToken* token,
                          MemoryDB* memory,
                          const std::string& currentCwd,
                          bool enableGritHistory,
-                         const std::string& threadId = {});
+                         const std::string& threadId = {},
+                         const VisionRoute& vision = {});
 
 // Run a shell command without the 30s timeout. Used by the Play button for
 // long-running builds. Same cancellation semantics as ToolBash (SIGTERM on

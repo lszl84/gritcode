@@ -71,10 +71,15 @@ struct MCPCallbacks {
     std::function<nlohmann::json(int)> setModel;
 
     // Returns {modelIndex, models, hasDeepseekKey, hasMistralKey,
-    // enableGritHistory} — non-secret preferences snapshot useful for
-    // verifying persistence and key-presence in tests. The actual key values
-    // are never returned over MCP.
+    // mistralEuEndpoint, enableGritHistory} — non-secret preferences snapshot
+    // useful for verifying persistence and key-presence in tests. The actual
+    // key values are never returned over MCP.
     std::function<nlohmann::json()> getPreferences;
+
+    // Turn Mistral's EU endpoint on or off, as the Settings checkbox does:
+    // persisted, and the model list is fetched again from the endpoint now in
+    // use. Returns {ok, mistralEuEndpoint}. Test hook.
+    std::function<nlohmann::json(bool)> setMistralEu;
 
     // Test-only selection drivers. Let MCP-driven tests exercise the same
     // HitTest / selection state the mouse events use, without simulating

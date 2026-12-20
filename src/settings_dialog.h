@@ -38,6 +38,7 @@ private:
         bool hadKey = false;  // a key was stored when the dialog opened
     };
     std::vector<KeyField> keyFields_;
+    wxCheckBox*   mistralEuCb_   = nullptr;
     wxCheckBox*   gritHistoryCb_ = nullptr;
     wxChoice*     effortChoice_  = nullptr;
     wxChoice*     claudeEffortChoice_ = nullptr;

@@ -107,6 +107,9 @@ class Grit:
     def preferences(self):
         return self._call("getPreferences")
 
+    def set_mistral_eu(self, eu):
+        return self._call("setMistralEu", {"eu": bool(eu)})
+
     def wait_idle(self, timeout=300, poll=1.0):
         deadline = time.time() + timeout
         while time.time() < deadline:

@@ -25,6 +25,7 @@ const char* kEnableGritKey    = "/UI/EnableGritHistory";
 const char* kLeftThreadsKey   = "/UI/LeftPaneThreads";
 const char* kReasoningEffortKey = "/DeepSeek/ReasoningEffort";
 const char* kClaudeEffortKey  = "/Claude/Effort";
+const char* kMistralEuKey     = "/Mistral/EuEndpoint";
 
 // The first Mistral model's index (kMistralIndexBase in chat_frame.cpp).
 constexpr int kFirstMistralModel = 200;
@@ -98,6 +99,18 @@ wxString Preferences::GetReasoningEffort() {
 void Preferences::SetReasoningEffort(const wxString& effort) {
     auto* cfg = wxConfigBase::Get();
     cfg->Write(kReasoningEffortKey, wxString(effort == "max" ? "max" : "high"));
+    cfg->Flush();
+}
+
+bool Preferences::GetMistralEuEndpoint() {
+    bool v = false;
+    wxConfigBase::Get()->Read(kMistralEuKey, &v, false);
+    return v;
+}
+
+void Preferences::SetMistralEuEndpoint(bool eu) {
+    auto* cfg = wxConfigBase::Get();
+    cfg->Write(kMistralEuKey, eu);
     cfg->Flush();
 }
 

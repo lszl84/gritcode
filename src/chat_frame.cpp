@@ -402,7 +402,10 @@ ModelRoute RouteForIndex(int idx, const RemoteModels& remoteModels) {
         const std::vector<MistralModel>& models = MistralModels(remoteModels);
         size_t i = (size_t)(idx - kMistralIndexBase);
         if (i < models.size()) {
-            return {MistralChatUrl().c_str(), models[i].id.c_str(), true,
+            // The endpoint is read here, for each request, so a change in
+            // Settings applies from the next one.
+            return {MistralChatUrl(Preferences::GetMistralEuEndpoint()).c_str(),
+                    models[i].id.c_str(), true,
                     Preferences::Provider::Mistral, kOutputTokenMax,
                     models[i].contextWindow};
         }
@@ -1798,8 +1801,17 @@ ChatFrame::ChatFrame()
                  Preferences::HasApiKey(Preferences::Provider::DeepSeek)},
                 {"hasMistralKey",
                  Preferences::HasApiKey(Preferences::Provider::Mistral)},
+                {"mistralEuEndpoint", Preferences::GetMistralEuEndpoint()},
                 {"enableGritHistory", Preferences::GetEnableGritHistory()},
             };
+        });
+    };
+    cb.setMistralEu = [this, guiSync](bool eu) -> nlohmann::json {
+        return guiSync([this, eu]() -> nlohmann::json {
+            // What saving the Settings dialog does for this setting.
+            Preferences::SetMistralEuEndpoint(eu);
+            FetchRemoteModelsAsync();
+            return {{"ok", true}, {"mistralEuEndpoint", eu}};
         });
     };
     cb.hitTest = [this, guiSync](int x, int y) -> nlohmann::json {
@@ -3057,10 +3069,16 @@ void ChatFrame::FetchRemoteModelsAsync() {
     // No key: nothing to fetch. The hardcoded fallback lists show.
     if (deepseekKey.empty() && mistralKey.empty()) return;
 
+    // The catalog of the endpoint the requests go to: a regional endpoint
+    // serves only the models hosted in its region.
+    const std::string mistralModelsUrl =
+        MistralModelsUrl(Preferences::GetMistralEuEndpoint());
+
     ChatFrame* self = this;
     WebCancelToken* token = &remoteModelsCancel_;
     token->cancelled.store(false);
-    remoteModelsWorker_ = std::thread([self, deepseekKey, mistralKey, token]() {
+    remoteModelsWorker_ = std::thread([self, deepseekKey, mistralKey,
+                                       mistralModelsUrl, token]() {
         auto get = [token](const std::string& url, const std::string& key) {
             WebRequestSpec spec;
             spec.url = url;
@@ -3103,7 +3121,7 @@ void ChatFrame::FetchRemoteModelsAsync() {
 
         std::optional<std::vector<MistralModel>> mistral;
         if (!mistralKey.empty()) {
-            WebResponse resp = get(MistralModelsUrl(), mistralKey);
+            WebResponse resp = get(mistralModelsUrl, mistralKey);
             if (resp.ok) mistral = MistralCatalogModels(resp.body);
         }
 
@@ -5346,6 +5364,7 @@ void ChatFrame::HandleCompletion(Thread& t, const wxString& errorIfFailed,
     // detaching (detach makes destructor cleanup impossible).
     if (t.toolWorker.joinable()) t.toolWorker.join();
     bool enableGrit = Preferences::GetEnableGritHistory();
+    const VisionRoute vision{.mistralEu = Preferences::GetMistralEuEndpoint()};
     // History search leaves out this thread (it's in context), unless
     // compaction summarised part of it away: then its old turns are worth
     // finding again.
@@ -5353,7 +5372,7 @@ void ChatFrame::HandleCompletion(Thread& t, const wxString& errorIfFailed,
         return m.is_object() && m.value("isSummary", false);
     });
     ++t.gen;
-    t.toolWorker = std::thread([this, jobs, token, cwd = t.cwd, enableGrit,
+    t.toolWorker = std::thread([this, jobs, token, cwd = t.cwd, enableGrit, vision,
                                 searchExclude = compacted ? std::string() : t.id,
                                 id = t.id, gen = t.gen]() {
         std::vector<ToolBatchEntry> results;
@@ -5366,7 +5385,7 @@ void ChatFrame::HandleCompletion(Thread& t, const wxString& errorIfFailed,
                 r = std::move(job.parseError);
             } else {
                 r = DispatchTool(job.name, job.argsParsed, token.get(),
-                                 &memory_, cwd, enableGrit, searchExclude);
+                                 &memory_, cwd, enableGrit, searchExclude, vision);
             }
             results.push_back({std::move(job.id), std::move(job.name),
                                std::move(job.argsJson), std::move(r)});

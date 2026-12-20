@@ -67,6 +67,8 @@ On other Linux distributions, install the equivalent development packages for wx
 
 Click the ⚙ gear button in the bottom toolbar to open Settings, then paste your DeepSeek API key ([get one here](https://platform.deepseek.com/)) or your Mistral API key ([get one here](https://console.mistral.ai/api-keys)). Keys are stored in the OS keyring: the macOS Keychain or the Linux Secret Service. Kilo Free needs no key.
 
+To keep Mistral inference in Europe, tick **Use Mistral's EU endpoint** in Settings. Requests then go to `api.eu.mistral.ai`, which Mistral runs in data centres in EU and EFTA countries, bills 10% higher and serves only the models hosted there. Without it they go to Mistral's global endpoint, which commits to no location.
+
 ## Claude
 
 The Model dropdown also offers **Claude (Opus 5.5)** and **Claude (Sonnet 5)**. These run your installed [Claude Code](https://code.claude.com/docs/en/setup) (the `claude` command) headlessly, so you need Claude Code installed and signed in: run `claude` once in a terminal and log in. Gritcode never sees your Claude credentials; usage goes to your own Claude account or API key.

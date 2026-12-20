@@ -10,14 +10,16 @@ namespace {
 
 using nlohmann::json;
 
-const std::string& BaseUrl() {
-    static const std::string base = [] {
-        const char* env = std::getenv("GRIT_MISTRAL_URL");
-        std::string url = env && *env ? env : "https://api.mistral.ai/v1";
-        while (!url.empty() && url.back() == '/') url.pop_back();
-        return url;
-    }();
-    return base;
+std::string BaseUrl(bool eu) {
+    // The override for both regions comes first: an instance pointed at a
+    // fake must not reach the real EU endpoint because the setting is on.
+    const char* env = eu ? std::getenv("GRIT_MISTRAL_EU_URL") : nullptr;
+    if (!env || !*env) env = std::getenv("GRIT_MISTRAL_URL");
+    std::string url = env && *env ? env
+                      : eu ? "https://api.eu.mistral.ai/v1"
+                           : "https://api.mistral.ai/v1";
+    while (!url.empty() && url.back() == '/') url.pop_back();
+    return url;
 }
 
 std::string StringOf(const json& obj, const char* key) {
@@ -84,14 +86,16 @@ std::string TextOfChunks(const json& chunks) {
 
 }  // namespace
 
-const std::string& MistralChatUrl() {
-    static const std::string url = BaseUrl() + "/chat/completions";
-    return url;
+const std::string& MistralChatUrl(bool eu) {
+    static const std::string global = BaseUrl(false) + "/chat/completions";
+    static const std::string regional = BaseUrl(true) + "/chat/completions";
+    return eu ? regional : global;
 }
 
-const std::string& MistralModelsUrl() {
-    static const std::string url = BaseUrl() + "/models";
-    return url;
+const std::string& MistralModelsUrl(bool eu) {
+    static const std::string global = BaseUrl(false) + "/models";
+    static const std::string regional = BaseUrl(true) + "/models";
+    return eu ? regional : global;
 }
 
 const std::vector<MistralModel>& MistralFallbackModels() {

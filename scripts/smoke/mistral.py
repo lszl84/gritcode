@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """
-Smoke test for the Mistral provider: what its chat requests carry.
+Smoke test for the Mistral provider: what its chat requests carry and which
+endpoint they go to.
 
 Usage:
     python3 scripts/smoke/mistral.py build/gritcode
 
 Runs the app only through ~/.local/share/grit-dev/run-hidden.sh (invisible
-Xvfb, temp HOME and data dir), with the free model and Mistral both pointed
-at a local fake (fake_model.py) and a made-up Mistral key from the
-environment, so nothing reaches Mistral.
+Xvfb, temp HOME and data dir), with the free model and Mistral's two
+endpoints all pointed at a local fake (fake_model.py), each under its own
+path, and a made-up Mistral key from the environment, so nothing reaches
+Mistral.
 """
 
 import json
@@ -45,10 +47,20 @@ def system_text(body):
 
 
 def chat_bodies(since=0):
-    """The chat requests the fake got from request number `since` on, without
-    the project brief's (a one-off the new thread starts)."""
-    return [b for b in Handler.bodies[since:]
+    """The chat requests the fake got from request number `since` on, each
+    with the path it came in on as "path", without the project brief's (a
+    one-off the new thread starts)."""
+    return [dict(b, path=p) for b, p in zip(Handler.bodies[since:], Handler.paths[since:])
             if not system_text(b).startswith("You write the project brief")]
+
+
+def wait_for(cond, timeout=20):
+    end = time.time() + timeout
+    while time.time() < end:
+        if cond():
+            return True
+        time.sleep(0.2)
+    return False
 
 
 def turn(g, message):
@@ -68,10 +80,11 @@ with open(os.path.join(DATA, "gritcode", "sessions.json"), "w") as f:
                "lastActiveCwd": P}, f)
 
 fake = serve(0.3)
+root = fake.removesuffix("/chat/completions")
 env = dict(os.environ, GRIT_TEST_DATA=DATA)
 pid = int(subprocess.check_output(
     [LAUNCHER, BIN, f"GRIT_MCP_PORT={PORT}", f"GRIT_FREE_MODEL_URL={fake}",
-     f"GRIT_MISTRAL_URL={fake.removesuffix('/chat/completions')}",
+     f"GRIT_MISTRAL_URL={root}/global", f"GRIT_MISTRAL_EU_URL={root}/eu",
      "GRIT_MISTRAL_API_KEY=smoke-test-key"],
     env=env, stderr=subprocess.DEVNULL))
 try:
@@ -114,6 +127,28 @@ try:
     sent = turn(g, "hello")
     check(sent and sent[0]["model"] == "kilo-auto/free" and "prompt_cache_key" not in sent[0],
           "a request to another provider carries no cache key")
+
+    print("-- the EU endpoint")
+    g.set_model(flash)
+    check(prefs.get("mistralEuEndpoint") is False, "it is off by default")
+    check(wait_for(lambda: "/global/models" in Handler.gets),
+          "the model list was asked of the global endpoint")
+    check(all(b["path"] == "/global/chat/completions" for b in chat_bodies()
+              if b["model"] == "mistral-5-flash"),
+          "and every Mistral request so far went there")
+    check(g.set_mistral_eu(True).get("mistralEuEndpoint") is True
+          and g.preferences().get("mistralEuEndpoint") is True, "turning it on is saved")
+    check(wait_for(lambda: "/eu/models" in Handler.gets),
+          "the model list is asked of the EU endpoint")
+    sent = turn(g, "Call the bash tool now with exactly this command: echo eu")
+    check(len(sent) == 2 and all(b["path"] == "/eu/chat/completions" for b in sent),
+          "the next turn goes to the EU endpoint, tool loop included")
+    check(all(b.get("prompt_cache_key") == "gritcode-" + second for b in sent),
+          "with the thread's cache key")
+    g.set_mistral_eu(False)
+    sent = turn(g, "hello")
+    check(sent and sent[0]["path"] == "/global/chat/completions",
+          "turning it off goes back to the global endpoint")
 finally:
     os.kill(pid, 15)
 

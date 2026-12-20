@@ -253,6 +253,12 @@ json MCPServer::HandleRequest(const json& request) {
         if (!cb_.getPreferences) return err(-32603, "not ready");
         return okResult(cb_.getPreferences());
     }
+    if (method == "setMistralEu") {
+        if (!cb_.setMistralEu) return err(-32603, "not ready");
+        if (!params.contains("eu") || !params["eu"].is_boolean())
+            return err(-32602, "missing/invalid 'eu' param");
+        return okResult(cb_.setMistralEu(params["eu"].get<bool>()));
+    }
     if (method == "hitTest") {
         if (!cb_.hitTest) return err(-32603, "not ready");
         if (!params.contains("x") || !params.contains("y"))

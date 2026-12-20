@@ -52,6 +52,13 @@ public:
     static wxString GetReasoningEffort();
     static void     SetReasoningEffort(const wxString& effort);
 
+    // Whether Mistral requests go to its EU endpoint (api.eu.mistral.ai,
+    // inference in EU and EFTA data centres) rather than the global one,
+    // which commits to no location. Defaults to false. Read for each
+    // request, so a change applies from the next one.
+    static bool GetMistralEuEndpoint();
+    static void SetMistralEuEndpoint(bool eu);
+
     // Claude Code effort, passed as `claude --effort`: "low", "medium",
     // "high", "xhigh" or "max". Empty (the default) passes no flag, so
     // Claude Code uses its own default for the model.

@@ -21,10 +21,17 @@ struct MistralModel {
     int contextWindow = 0;  // tokens, input and output together
 };
 
-// Endpoints. GRIT_MISTRAL_URL replaces the base (https://api.mistral.ai/v1):
-// a test/dev hook like GRIT_FREE_MODEL_URL, for a local fake.
-const std::string& MistralChatUrl();
-const std::string& MistralModelsUrl();
+// Endpoints. `eu` picks Mistral's EU endpoint (api.eu.mistral.ai), which runs
+// inference in data centres in EU and EFTA countries, bills 10% more and
+// serves only the models hosted there, over the global one (api.mistral.ai),
+// which commits to no location. The strings live as long as the program.
+//
+// GRIT_MISTRAL_URL replaces the base (https://api.mistral.ai/v1) of both: a
+// test/dev hook like GRIT_FREE_MODEL_URL, for a local fake. With
+// GRIT_MISTRAL_EU_URL set as well, the EU endpoint has that base instead, so
+// a test can tell where a request went.
+const std::string& MistralChatUrl(bool eu);
+const std::string& MistralModelsUrl(bool eu);
 
 // The models offered when the catalog hasn't been fetched (no API key,
 // network error, unreadable response). A fetched catalog lists these first

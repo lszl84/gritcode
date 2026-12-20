@@ -748,7 +748,8 @@ std::string MimeForImagePath(const std::string& path) {
     return {};
 }
 
-std::string ToolAskVision(const nlohmann::json& args, const std::string& cwd) {
+std::string ToolAskVision(const nlohmann::json& args, const std::string& cwd,
+                          const VisionRoute& vision) {
     std::string path = GetStringArg(args, "path");
     if (path.empty()) return "Error: missing 'path' argument";
     path = ResolvePath(path, cwd);
@@ -784,7 +785,7 @@ std::string ToolAskVision(const nlohmann::json& args, const std::string& cwd) {
         Preferences::GetApiKey(Preferences::Provider::DeepSeek)
             .ToStdString(wxConvUTF8);
     if (key.empty()) {
-        url = MistralChatUrl();
+        url = MistralChatUrl(vision.mistralEu);
         model = kMistralVisionModel;
         key = Preferences::GetApiKey(Preferences::Provider::Mistral)
                   .ToStdString(wxConvUTF8);
@@ -1356,7 +1357,8 @@ std::string DispatchTool(const std::string& name, const nlohmann::json& args,
                          MemoryDB* memory,
                          const std::string& currentCwd,
                          bool enableGritHistory,
-                         const std::string& threadId) {
+                         const std::string& threadId,
+                         const VisionRoute& vision) {
     if (token && token->cancelled.load()) return "[cancelled]";
     try {
         if (name == "read_file")     return CapOutput(ToolReadFile(args, currentCwd));
@@ -1365,7 +1367,8 @@ std::string DispatchTool(const std::string& name, const nlohmann::json& args,
         if (name == "bash")          return CapOutput(ToolBash(args, token, currentCwd));
         if (name == "list_directory")return CapOutput(ToolListDirectory(args, currentCwd));
         if (name == "web_fetch")     return ToolWebFetch(args);   // already capped
-        if (name == "ask_vision")    return CapOutput(ToolAskVision(args, currentCwd));
+        if (name == "ask_vision")
+            return CapOutput(ToolAskVision(args, currentCwd, vision));
 
         if (name == "web_search")    return ToolWebSearch(args);  // already capped
         if (name == "grit_history_search" || name == "grit_history_fetch") {
