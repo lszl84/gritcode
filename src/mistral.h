@@ -10,6 +10,8 @@
 //    and the thinking goes back to the API the same way (there is no
 //    `reasoning_content`);
 //  - a request carrying a field the API doesn't know is refused (HTTP 422);
+//  - a repeated prompt prefix is billed at the cached price only for requests
+//    that carry a `prompt_cache_key`;
 //  - tool call ids are 9 letters or digits;
 //  - GET /models lists every alias of every kind of model;
 //  - errors are {"message": ...} or {"detail": ...}, not {"error": {...}}.
@@ -57,6 +59,12 @@ ContentParts SplitContent(const nlohmann::json& content);
 // with `reasoning_content` on assistant messages): only the fields the API
 // knows, reasoning as a thinking chunk, tool call ids in Mistral's format.
 nlohmann::json MistralWireMessages(const nlohmann::json& messages);
+
+// The `prompt_cache_key` for the chat requests of thread `threadId`: the same
+// on every request of a thread, which is what lets Mistral find the cached
+// prefix. Mistral asks for no secrets in it; a thread id is a random number
+// or a hash of the folder's path.
+std::string MistralCacheKey(const std::string& threadId);
 
 // The message of a Mistral error body, or empty when `body` isn't one.
 std::string MistralErrorMessage(const nlohmann::json& body);

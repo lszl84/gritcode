@@ -253,6 +253,10 @@ nlohmann::json MistralWireMessages(const nlohmann::json& messages) {
     return out;
 }
 
+std::string MistralCacheKey(const std::string& threadId) {
+    return "gritcode-" + threadId;
+}
+
 std::string MistralErrorMessage(const nlohmann::json& body) {
     if (!body.is_object()) return std::string();
     // {"object": "error", "message": "...", "type": "...", "code": "1300"}

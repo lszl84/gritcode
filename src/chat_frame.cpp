@@ -4943,6 +4943,12 @@ void ChatFrame::DoSendActualRequest(Thread& t) {
         req["reasoning_effort"] =
             std::string(Preferences::GetReasoningEffort().utf8_string());
     }
+    // Mistral serves the part of a prompt it has seen before from cache, at
+    // a tenth of the input price, only for requests that carry a cache key.
+    // A tool loop resends the whole conversation on every step, so without
+    // one nearly all of a turn's input is billed at the full price.
+    if (route.provider == Preferences::Provider::Mistral && route.needsApiKey)
+        req["prompt_cache_key"] = MistralCacheKey(t.id);
 
     // error_handler_t::replace silently swaps invalid UTF-8 bytes in any
     // history string (bash output, file contents, model glitches, user paste)
