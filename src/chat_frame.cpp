@@ -1,6 +1,7 @@
 #include "chat_frame.h"
 #include "omarchy_theme.h"
 #include "hyprland.h"
+#include "deepseek.h"
 #include "editor_indent.h"
 #include "format_u8.h"
 #include "inline_parser.h"
@@ -417,7 +418,7 @@ ModelRoute RouteForIndex(int idx, const RemoteModels& remoteModels) {
     const std::vector<std::string>& models = DeepseekModels(remoteModels);
     size_t i = (size_t)(idx - 1);
     if (i < models.size()) {
-        return {"https://api.deepseek.com/chat/completions",
+        return {DeepseekChatUrl().c_str(),
                 models[i].c_str(), true, Preferences::Provider::DeepSeek,
                 kOutputTokenMax, 1000000};
     }
@@ -513,6 +514,14 @@ std::string StringField(const nlohmann::json& m, const char* key) {
 
 bool IsClaudeModelId(const std::string& id) {
     return id.rfind("claude-", 0) == 0;
+}
+
+// The provider ask_vision uses for a model's tool calls: the model's own, so
+// a thread's images go where its conversation goes. The free model has none.
+VisionProvider VisionProviderFor(const std::string& modelId) {
+    if (IsMistralModelId(modelId)) return VisionProvider::Mistral;
+    if (modelId.rfind("deepseek-", 0) == 0) return VisionProvider::DeepSeek;
+    return VisionProvider::Any;
 }
 
 // Dropdown-style label for a model id recorded in history ("model" field).
@@ -3095,7 +3104,7 @@ void ChatFrame::FetchRemoteModelsAsync() {
         // fetched remains; if there is none, the hardcoded fallback shows.
         std::optional<std::vector<std::string>> deepseek;
         if (!deepseekKey.empty()) {
-            WebResponse resp = get("https://api.deepseek.com/models", deepseekKey);
+            WebResponse resp = get(DeepseekModelsUrl(), deepseekKey);
             if (resp.ok) {
                 try {
                     std::vector<std::string> models;
@@ -5364,7 +5373,8 @@ void ChatFrame::HandleCompletion(Thread& t, const wxString& errorIfFailed,
     // detaching (detach makes destructor cleanup impossible).
     if (t.toolWorker.joinable()) t.toolWorker.join();
     bool enableGrit = Preferences::GetEnableGritHistory();
-    const VisionRoute vision{.mistralEu = Preferences::GetMistralEuEndpoint()};
+    const VisionRoute vision{.provider = VisionProviderFor(t.requestModel),
+                             .mistralEu = Preferences::GetMistralEuEndpoint()};
     // History search leaves out this thread (it's in context), unless
     // compaction summarised part of it away: then its old turns are worth
     // finding again.

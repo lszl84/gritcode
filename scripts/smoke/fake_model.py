@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """
 A fake OpenAI-compatible model for the smoke tests: POST /chat/completions
-answers with a scripted SSE stream, picked by the last message:
+(under any path prefix, so one fake can stand in for several endpoints)
+answers with a scripted SSE stream, or with one JSON completion when the
+request doesn't ask for a stream, picked by the last message:
 
 - a user message "Call the bash tool now with exactly this command: CMD"
   calls bash with CMD (the rest of that line);
@@ -108,6 +110,14 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
                 self.wfile.write(b'{"error": {"message": "fake model: scripted failure"}}')
+                return
+            if not request.get("stream"):  # ask_vision: one JSON completion
+                message = dict(reply_for(messages), role="assistant")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({"choices": [
+                    {"index": 0, "message": message, "finish_reason": "stop"}]}).encode())
                 return
             body = sse(reply_for(messages), "SSE-CRLF" in markers,
                        "SSE-UNTERMINATED" in markers)

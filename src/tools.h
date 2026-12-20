@@ -28,9 +28,23 @@ struct ToolCancelToken {
     std::atomic<int> activePgid{0};
 };
 
+// The provider whose vision model ask_vision uses.
+enum class VisionProvider {
+    Any,  // whichever has a key saved, DeepSeek first
+    DeepSeek,
+    Mistral,
+};
+
 // Where ask_vision may send an image. Filled in on the GUI thread, from the
-// Settings, before the worker that runs the tools starts.
+// calling thread's model and the Settings, before the worker that runs the
+// tools starts.
 struct VisionRoute {
+    // The provider of the model that called the tool, so a thread's images
+    // go where its conversation goes and nowhere else: a thread on Mistral
+    // doesn't hand a screenshot to DeepSeek because a DeepSeek key is saved
+    // too. Any for a model with no vision provider of its own (the free
+    // tier).
+    VisionProvider provider = VisionProvider::Any;
     bool mistralEu = false;  // Mistral's EU endpoint rather than the global one
 };
 

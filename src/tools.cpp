@@ -1,4 +1,5 @@
 #include "tools.h"
+#include "deepseek.h"
 #include "format_u8.h"
 #include "memory.h"
 #include "mistral.h"
@@ -777,23 +778,40 @@ std::string ToolAskVision(const nlohmann::json& args, const std::string& cwd,
         return "Error: unsupported image format (use png, jpg, gif, or webp): "
                + path;
 
-    // DeepSeek's vision model when there is a DeepSeek key, otherwise a
-    // Mistral model (its chat models take images).
-    std::string url = "https://api.deepseek.com/chat/completions";
-    std::string model = "deepseek-v4-flash-vision-exp";
-    std::string key =
-        Preferences::GetApiKey(Preferences::Provider::DeepSeek)
-            .ToStdString(wxConvUTF8);
-    if (key.empty()) {
-        url = MistralChatUrl(vision.mistralEu);
-        model = kMistralVisionModel;
-        key = Preferences::GetApiKey(Preferences::Provider::Mistral)
-                  .ToStdString(wxConvUTF8);
+    // The vision model of the provider the calling thread is on: DeepSeek's,
+    // or a Mistral model (its chat models take images). A thread on neither
+    // (the free tier) uses whichever has a key, DeepSeek first. The other
+    // provider's key is never a fallback for a thread that has a provider:
+    // its images would leave for somewhere its conversation doesn't go.
+    auto keyOf = [](Preferences::Provider p) {
+        return Preferences::GetApiKey(p).ToStdString(wxConvUTF8);
+    };
+    bool mistral = vision.provider == VisionProvider::Mistral;
+    std::string key;
+    if (!mistral) {
+        key = keyOf(Preferences::Provider::DeepSeek);
+        mistral = key.empty() && vision.provider == VisionProvider::Any;
     }
-    if (key.empty())
+    if (mistral) key = keyOf(Preferences::Provider::Mistral);
+    if (key.empty()) {
+        switch (vision.provider) {
+        case VisionProvider::DeepSeek:
+            return "Error: no DeepSeek API key configured (Settings). Images "
+                   "in a DeepSeek thread are only sent to DeepSeek.";
+        case VisionProvider::Mistral:
+            return "Error: no Mistral API key configured (Settings). Images "
+                   "in a Mistral thread are only sent to Mistral.";
+        case VisionProvider::Any:
+            break;
+        }
         return "Error: no DeepSeek or Mistral API key configured (Settings). "
                "Vision requires one of them and is not available on the free "
                "tier.";
+    }
+    const std::string url = mistral ? MistralChatUrl(vision.mistralEu)
+                                    : DeepseekChatUrl();
+    const std::string model = mistral ? kMistralVisionModel
+                                      : "deepseek-v4-flash-vision-exp";
 
     std::string dataUrl = "data:" + mime + ";base64," + Base64Encode(bytes);
 

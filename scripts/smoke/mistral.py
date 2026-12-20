@@ -1,18 +1,19 @@
 #!/usr/bin/env python3
 """
-Smoke test for the Mistral provider: what its chat requests carry and which
-endpoint they go to.
+Smoke test for the Mistral provider: what its chat requests carry, which
+endpoint they go to, and which provider a thread's images go to.
 
 Usage:
     python3 scripts/smoke/mistral.py build/gritcode
 
 Runs the app only through ~/.local/share/grit-dev/run-hidden.sh (invisible
-Xvfb, temp HOME and data dir), with the free model and Mistral's two
-endpoints all pointed at a local fake (fake_model.py), each under its own
-path, and a made-up Mistral key from the environment, so nothing reaches
-Mistral.
+Xvfb, temp HOME and data dir), with the free model, DeepSeek and Mistral's
+two endpoints all pointed at a local fake (fake_model.py), each under its
+own path, and made-up DeepSeek and Mistral keys from the environment, so
+nothing reaches either provider.
 """
 
+import base64
 import json
 import os
 import random
@@ -85,7 +86,8 @@ env = dict(os.environ, GRIT_TEST_DATA=DATA)
 pid = int(subprocess.check_output(
     [LAUNCHER, BIN, f"GRIT_MCP_PORT={PORT}", f"GRIT_FREE_MODEL_URL={fake}",
      f"GRIT_MISTRAL_URL={root}/global", f"GRIT_MISTRAL_EU_URL={root}/eu",
-     "GRIT_MISTRAL_API_KEY=smoke-test-key"],
+     "GRIT_MISTRAL_API_KEY=smoke-test-key",
+     f"GRIT_DEEPSEEK_URL={root}/deepseek", "GRIT_DEEPSEEK_API_KEY=smoke-test-key"],
     env=env, stderr=subprocess.DEVNULL))
 try:
     # Wait for this instance's own port (Grit would also try the next ones).
@@ -149,6 +151,37 @@ try:
     sent = turn(g, "hello")
     check(sent and sent[0]["path"] == "/global/chat/completions",
           "turning it off goes back to the global endpoint")
+
+    # Both keys are saved, so either provider could take an image; it has to
+    # be the one the thread is on.
+    print("-- ask_vision")
+    with open(os.path.join(P, "shot.png"), "wb") as f:  # 1x1, transparent
+        f.write(base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA"
+            "60e6kgAAAABJRU5ErkJggg=="))
+
+    def look(g):
+        """Has the selected model call ask_vision; returns (path, model) of
+        each request that carried an image."""
+        sent = turn(g, 'Call these tools now: [["ask_vision", {"path": "shot.png"}]]')
+        return [(b["path"], b["model"]) for b in sent
+                if any(isinstance(m.get("content"), list)
+                       and any(part.get("type") == "image_url" for part in m["content"])
+                       for m in b["messages"])]
+
+    check(prefs.get("hasDeepseekKey"), "a DeepSeek key is saved as well")
+    check(look(g) == [("/global/chat/completions", "mistral-5-flash")],
+          "a Mistral thread's image goes to Mistral, not to DeepSeek")
+    g.set_mistral_eu(True)
+    check(look(g) == [("/eu/chat/completions", "mistral-5-flash")],
+          "to its EU endpoint when that is on")
+    g.set_mistral_eu(False)
+    g.set_model(prefs["models"].index("DeepSeek Flash"))
+    check(look(g) == [("/deepseek/chat/completions", "deepseek-v4-flash-vision-exp")],
+          "a DeepSeek thread's image goes to DeepSeek")
+    g.set_model(0)
+    check(look(g) == [("/deepseek/chat/completions", "deepseek-v4-flash-vision-exp")],
+          "the free model has no provider of its own: DeepSeek's key comes first")
 finally:
     os.kill(pid, 15)
 
