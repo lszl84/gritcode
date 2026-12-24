@@ -180,7 +180,7 @@ try:
     check(any("compact a long" in b["messages"][0]["content"] for b in sent),
           "the older part is summarized")
     last = sent[-1]["messages"]
-    check(any(m["role"] == "user" and "Prior conversation" in m["content"] for m in last),
+    check(any(m["role"] == "user" and "Fake summary." in m["content"] for m in last),
           "the summary reaches the model as a user turn")
     check(all(b["max_tokens"] < 32768 for b in sent), "max_tokens stays inside the window")
 

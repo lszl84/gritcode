@@ -544,8 +544,12 @@ std::string StringField(const nlohmann::json& m, const char* key) {
 
 // Request messages with each compaction summary (stored as an assistant
 // message) moved into the user turn after it, or made a user turn of its own.
-// For local models: some chat templates (Qwen's) refuse a conversation with
-// no user turn, which is what a compaction inside a tool loop leaves.
+// After a compaction in the middle of a tool loop an assistant message
+// follows it, and of two adjacent assistant messages only the last is sent;
+// some chat templates (Qwen's) also refuse a conversation with no user turn.
+// Tool results right after a summary answer calls that were summarized away,
+// which APIs refuse, so they are left out (SelectTailSplit no longer cuts
+// there, but saved threads can have such a cut).
 nlohmann::json SummariesAsUserTurns(const nlohmann::json& messages) {
     nlohmann::json out = nlohmann::json::array();
     std::string summary;
@@ -558,6 +562,7 @@ nlohmann::json SummariesAsUserTurns(const nlohmann::json& messages) {
         nlohmann::json next = m;
         const std::string role = StringField(m, "role");
         if (!summary.empty() && role != "system") {
+            if (role == "tool") continue;
             if (role == "user")
                 next["content"] = summary + "\n\n" + StringField(m, "content");
             else
@@ -4943,7 +4948,7 @@ void ChatFrame::DoSendActualRequest(Thread& t) {
     // system prompt. Done per-request rather than baked into stored history
     // so it doesn't accumulate across turns.
     nlohmann::json messages = BuildModelView(t);
-    if (route.local) messages = SummariesAsUserTurns(messages);
+    messages = SummariesAsUserTurns(messages);
     if (!messages.empty() && messages[0].is_object()
         && messages[0].value("role", std::string{}) == "system") {
         std::string base = messages[0].value("content", std::string{});
@@ -6075,7 +6080,10 @@ bool ChatFrame::MaybeCompactThenSend(Thread& t) {
     // conversation stays verbatim; everything before it is the head we
     // summarize. This replaces the old "keep 2 user turns" rule (which was
     // unbounded) with OpenCode's bounded preserveRecentBudget.
-    int splitIdx = SelectTailSplit(t);
+    ModelRoute route =
+        CompletionRoute(ModelIndexFor(t), t.turnModelIndex, remoteModels_);
+    int usable = route.contextWindow - kBufferTokens;
+    int splitIdx = SelectTailSplit(t, std::min(3 * kTailBudgetTokens, usable));
     // Nothing older than the protected tail to summarize.
     if (splitIdx <= 1) return false;
 
@@ -6085,16 +6093,13 @@ bool ChatFrame::MaybeCompactThenSend(Thread& t) {
     // so compaction fires ~7x less often.
     nlohmann::json view = BuildModelView(t);
     int viewTokens = EstimatePromptTokens(view);
-    ModelRoute route =
-        CompletionRoute(ModelIndexFor(t), t.turnModelIndex, remoteModels_);
-    int usable = route.contextWindow - kBufferTokens;
     if (viewTokens < usable) return false;
 
     RunSummaryThenSend(t, splitIdx);
     return true;
 }
 
-int ChatFrame::SelectTailSplit(const Thread& t) {
+int ChatFrame::SelectTailSplit(const Thread& t, int maxTokens) {
     int histSize = (int)t.history.size();
     int tailTokens = 0;
     int splitIdx = histSize;
@@ -6111,6 +6116,16 @@ int ChatFrame::SelectTailSplit(const Thread& t) {
         if (tailTokens > 0 && tailTokens + t > kTailBudgetTokens) break;
         tailTokens += t;
         splitIdx = i;
+    }
+    // The budget can run out among a message's tool results. They only make
+    // sense with the calls they answer (APIs refuse them alone), so take in
+    // the rest, or if that is too much leave them all to the summary.
+    auto isTool = [&](int i) { return StringField(t.history[i], "role") == "tool"; };
+    if (splitIdx < histSize && isTool(splitIdx)) {
+        int start = splitIdx;
+        while (start > 0 && isTool(start)) tailTokens += EstimateMessageTokens(t.history[--start]);
+        if (tailTokens <= maxTokens) return start;
+        while (splitIdx < histSize && isTool(splitIdx)) ++splitIdx;
     }
     return splitIdx;
 }

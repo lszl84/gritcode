@@ -12,6 +12,7 @@ request doesn't ask for a stream, picked by the last message:
 - tool results get the text "Results: <result> | <result> ...";
 - a project brief request (its system prompt starts "You write the project
   brief") gets "Fake brief. " followed by the material it was sent;
+- a compaction request ("You are helping to compact ...") gets "Fake summary.";
 - anything else gets the text "ok".
 
 Markers in the last user message, before any of those "Call ..." lines (so a
@@ -49,6 +50,8 @@ def reply_for(messages):
     last = messages[-1]
     if text_of(messages[0]).startswith("You write the project brief"):
         return {"content": "Fake brief. " + text_of(last)}
+    if text_of(messages[0]).startswith("You are helping to compact"):
+        return {"content": "Fake summary."}
     if last["role"] == "tool":
         results = []
         for m in reversed(messages):

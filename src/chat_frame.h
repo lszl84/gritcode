@@ -740,8 +740,10 @@ private:
     bool MaybeCompactThenSend(Thread& t);
     // Index into t.history marking the start of the verbatim tail (the most
     // recent ~kTailBudgetTokens of non-summary, non-system, non-compacted
-    // messages). Messages before this index are the head to summarize.
-    static int SelectTailSplit(const Thread& t);
+    // messages). Messages before this index are the head to summarize. Never
+    // separates tool results from their calls; to keep both, the tail may
+    // grow to `maxTokens`.
+    static int SelectTailSplit(const Thread& t, int maxTokens);
     // Fires the summary stream request. The head [0..splitIdx) of
     // t.history is summarized into a single user-role message.
     void RunSummaryThenSend(Thread& t, int splitIdx);
