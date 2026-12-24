@@ -1,4 +1,5 @@
 #include "local_models.h"
+#include "model_images.h"
 #include "streaming_web_request.h"
 #include <algorithm>
 #include <array>
@@ -113,7 +114,8 @@ std::vector<LocalModel> ParseLocalModels(const std::string& body) {
             }))
             continue;
         model.contextWindow = WindowOf(m);
-        model.textOnly = type == "llm";
+        if (!type.empty())
+            model.vision = type == "vlm" ? LocalModel::Vision::Yes : LocalModel::Vision::No;
         out.push_back(std::move(model));
     }
     return out;
@@ -173,12 +175,33 @@ std::string LocalIdFromRecord(const std::string& recorded) {
     return IsLocalRecordId(recorded) ? recorded.substr(kRecordPrefix.size()) : recorded;
 }
 
-nlohmann::json LocalWireMessages(const nlohmann::json& messages, size_t maxArgChars) {
+nlohmann::json LocalWireMessages(const nlohmann::json& messages, size_t maxArgChars,
+                                 bool imagesInToolResults) {
     json out = json::array();
+    json waiting = json::array();  // image parts for a user message after the tool results
     if (!messages.is_array()) return out;
     for (const auto& m : messages) {
         if (!m.is_object()) continue;
-        json w = {{"role", StringOf(m, "role")}, {"content", StringOf(m, "content")}};
+        const std::string role = StringOf(m, "role");
+        json w = {{"role", role}, {"content", StringOf(m, "content")}};
+        json parts = json::array();
+        if (const auto images = m.find("images"); images != m.end() && images->is_array())
+            for (const auto& image : *images)
+                if (json part = ImagePart(image); !part.is_null()) parts.push_back(std::move(part));
+        if (role == "tool" && !imagesInToolResults) {
+            for (auto& part : parts) waiting.push_back(std::move(part));
+            parts.clear();
+        } else if (!waiting.empty()) {
+            // Two user messages in a row are refused by some chat templates.
+            if (role == "user") parts.insert(parts.end(), waiting.begin(), waiting.end());
+            else out.push_back({{"role", "user"}, {"content", std::move(waiting)}});
+            waiting = json::array();
+        }
+        if (!parts.empty()) {
+            const json text = {{"type", "text"}, {"text", w["content"]}};
+            parts.insert(parts.begin(), text);
+            w["content"] = std::move(parts);
+        }
         for (const char* key : {"reasoning_content", "tool_call_id", "name"})
             if (std::string v = StringOf(m, key); !v.empty()) w[key] = std::move(v);
         if (const auto calls = m.find("tool_calls");
@@ -199,5 +222,6 @@ nlohmann::json LocalWireMessages(const nlohmann::json& messages, size_t maxArgCh
         }
         out.push_back(std::move(w));
     }
+    if (!waiting.empty()) out.push_back({{"role", "user"}, {"content", std::move(waiting)}});
     return out;
 }

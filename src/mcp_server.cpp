@@ -192,7 +192,8 @@ json MCPServer::HandleRequest(const json& request) {
     }
     if (method == "setInput") {
         if (!cb_.setInput) return err(-32603, "not ready");
-        return okResult(cb_.setInput(params.value("text", "")));
+        return okResult(cb_.setInput(params.value("text", ""),
+                                     params.value("images", std::vector<std::string>())));
     }
     if (method == "togglePanel") {
         if (!cb_.togglePanel) return err(-32603, "not ready");

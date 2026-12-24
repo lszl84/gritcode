@@ -113,6 +113,9 @@ class Grit:
     def set_local_server(self, address):
         return self._call("setLocalServer", {"address": address})
 
+    def set_input(self, text="", images=()):
+        return self._call("setInput", {"text": text, "images": list(images)})
+
     def wait_idle(self, timeout=300, poll=1.0):
         deadline = time.time() + timeout
         while time.time() < deadline:

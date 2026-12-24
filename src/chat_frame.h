@@ -89,6 +89,9 @@ private:
     std::vector<PendingImage> pendingImages_;
     wxPanel* imageRow_ = nullptr;
     wxSizer* imageSizer_ = nullptr;
+    // Below the thumbnails, when the selected model can't see images.
+    wxStaticText* imageWarning_ = nullptr;
+    void UpdateImageWarning();
 
     // A queued user message plus any images attached to it.
     struct QueuedMessage {
@@ -130,6 +133,7 @@ private:
         std::string name;
         std::string argsJson;  // raw arguments string for display
         std::string result;
+        nlohmann::json images = nlohmann::json::array();  // what view_image looked at
     };
 
     // One conversation. Several threads can run at once (one running turn per
@@ -196,6 +200,13 @@ private:
         // Model id of the in-flight OpenAI-style completion, recorded on the
         // assistant messages it produces.
         std::string requestModel;
+        // How that completion gets the thread's images, and whether any went
+        // out in user messages or tool results.
+        ImageInput imageInput = ImageInput::AskVision;
+        bool sentImages = false;
+        bool sentToolImages = false;
+        // Set once its local server refused images sent the better way.
+        ImageInput imageFallback = ImageInput::Inline;
 
         StreamingWebRequest request;
         // Feeds streamed assistant text to the canvas while the thread is shown.
@@ -711,6 +722,7 @@ private:
     void PruneToolOutputs(nlohmann::json& tail) const;
     void EmitImageBlock(Thread& t, const std::string& hash, const std::string& mime,
                         const std::string& name);
+    void EmitImageBlocks(Thread& t, const nlohmann::json& images);  // a message's `images`
     Block MakeImageBlock(const std::string& hash, const std::string& mime, const std::string& name);
     // Markdown stream for the thread's in-flight reply: its blocks go to the
     // canvas while the thread is shown and are dropped otherwise.

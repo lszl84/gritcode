@@ -80,6 +80,8 @@ Gritcode works with any server that has an OpenAI-compatible API, such as oMLX, 
 
 A thread on a local model sends its messages, images, subagents and project brief only to that server. If the server is down, the turn fails with a message instead of moving to a hosted model. The agent's web search and URL fetch tools still use the internet.
 
+When the server says a model has vision (oMLX does), it sees images directly: the ones you attach, and the ones the agent opens itself, such as a screenshot of its work. The last few stay in the conversation, and older ones are replaced by their path, so the model can open them again. If the server says a model takes only text, Gritcode warns you when you attach an image.
+
 **Context limit** sets how much of a conversation the model gets before Gritcode summarizes the older part. Automatic uses the size the server reports, or 32K when it reports none. Lower it if long threads get slow or run out of memory.
 
 ## Claude

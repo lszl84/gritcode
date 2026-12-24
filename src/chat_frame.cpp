@@ -172,6 +172,11 @@ int EstimatePromptTokens(const nlohmann::json& messages) {
         if (!m.is_object()) continue;
         if (m.contains("content") && m["content"].is_string())
             promptChars += m["content"].get_ref<const std::string&>().size();
+        // Text beside images; SelectInlineImages counts the images.
+        if (m.contains("content") && m["content"].is_array())
+            for (const auto& part : m["content"])
+                if (part.contains("text") && part["text"].is_string())
+                    promptChars += part["text"].get_ref<const std::string&>().size();
         if (m.contains("reasoning_content") && m["reasoning_content"].is_string())
             promptChars += m["reasoning_content"].get_ref<const std::string&>().size();
         if (m.contains("tool_calls") && m["tool_calls"].is_array()) {
@@ -306,6 +311,7 @@ struct ModelRoute {
     // The user's own server (see local_models.h). needsApiKey is false: a key
     // is sent when there is one, and nothing is refused without.
     bool local = false;
+    LocalModel::Vision vision = LocalModel::Vision::Unknown;  // for `local`
 
     // The model's id as threads record it.
     std::string RecordId() const { return local ? LocalRecordId(model) : model; }
@@ -409,6 +415,7 @@ ModelRoute RouteForIndex(int idx, const RemoteModels& remoteModels) {
         if (i < remoteModels.local.size()) {
             route.model = remoteModels.local[i].id;
             route.contextWindow = LocalWindow(remoteModels.local[i]);
+            route.vision = remoteModels.local[i].vision;
         }
         return route;
     }
@@ -574,6 +581,25 @@ nlohmann::json SummariesAsUserTurns(const nlohmann::json& messages) {
         out.push_back(std::move(next));
     }
     if (!summary.empty()) out.push_back({{"role", "user"}, {"content", summary}});
+    return out;
+}
+
+// How a route's model gets the images of a thread. `fallback` is what the
+// thread's server turned out to take (Thread::imageFallback).
+ImageInput ImageInputFor(const ModelRoute& route, ImageInput fallback) {
+    if (!route.local || route.vision == LocalModel::Vision::Unknown) return ImageInput::AskVision;
+    return route.vision == LocalModel::Vision::Yes ? fallback : ImageInput::None;
+}
+
+// "[image: PATH]" lines for a message's images, for transcripts.
+std::string ImageLines(const nlohmann::json& m) {
+    std::string out;
+    if (!m.contains("images") || !m["images"].is_array()) return out;
+    for (const auto& img : m["images"]) {
+        const std::string path =
+            ImageStore::PathFor(StringField(img, "sha256"), StringField(img, "mime"));
+        if (!path.empty()) out += "[image: " + path + "]\n";
+    }
     return out;
 }
 
@@ -771,7 +797,7 @@ std::string HandoverTranscript(const std::vector<nlohmann::json>& h,
         }
         if (role == "tool") {
             out += "[tool result " + StringField(m, "name") + "]\n"
-                   + Truncated(StringField(m, "content"), 2000) + "\n\n";
+                   + Truncated(StringField(m, "content"), 2000) + "\n" + ImageLines(m) + "\n";
             continue;
         }
         out += "--- " + role;
@@ -1391,6 +1417,8 @@ ChatFrame::ChatFrame(const std::string& newThreadCwd)
     imageSizer_ = new wxWrapSizer(wxHORIZONTAL);
     imageRow_->SetSizer(imageSizer_);
     imageRow_->Hide();
+    imageWarning_ = new wxStaticText(panel, wxID_ANY, wxString());
+    imageWarning_->Hide();
 
     auto* inputRow = new wxBoxSizer(wxHORIZONTAL);
     input_ = new wxTextCtrl(panel, ID_INPUT, "",
@@ -1416,6 +1444,7 @@ ChatFrame::ChatFrame(const std::string& newThreadCwd)
 #endif
     outer->Add(chipRow_, 0, wxEXPAND | wxTOP, 4);
     outer->Add(imageRow_, 0, wxEXPAND | wxTOP, 4);
+    outer->Add(imageWarning_, 0, wxEXPAND | wxTOP, 4);
     outer->Add(inputRow, 0, wxEXPAND);
     outer->Add(toolbarRow, 0, wxEXPAND | wxTOP, 4);
 
@@ -1772,6 +1801,10 @@ ChatFrame::ChatFrame(const std::string& newThreadCwd)
                 {"pendingQueue", std::move(queue)},
                 {"continueQueueVisible", continueQueueBtn_->IsShown()},
                 {"input", input_->GetValue().utf8_string()},
+                {"attached", (int)pendingImages_.size()},
+                {"imageWarning", imageWarning_->IsShown()
+                                     ? imageWarning_->GetLabelText().utf8_string()
+                                     : std::string()},
             };
         });
     };
@@ -2068,9 +2101,13 @@ ChatFrame::ChatFrame(const std::string& newThreadCwd)
             return {{"ok", true}, {"promptCount", promptCount}};
         });
     };
-    cb.setInput = [this, guiSync](const std::string& text) -> nlohmann::json {
-        return guiSync([this, text]() -> nlohmann::json {
+    cb.setInput = [this, guiSync](const std::string& text,
+                                  const std::vector<std::string>& images) -> nlohmann::json {
+        return guiSync([this, text, images]() -> nlohmann::json {
             input_->SetValue(wxString::FromUTF8(text));
+            wxArrayString files;
+            for (const auto& path : images) files.Add(wxString::FromUTF8(path));
+            if (!files.empty()) AddDroppedFiles(files);
             return {{"ok", true}};
         });
     };
@@ -2222,6 +2259,23 @@ void ChatFrame::RebuildImageRow() {
     imageRow_->Show(any);
     imageRow_->GetContainingSizer()->Layout();
     if (auto* fs = GetSizer()) fs->Layout();
+    UpdateImageWarning();
+}
+
+void ChatFrame::UpdateImageWarning() {
+    if (!imageWarning_) return;  // still being built
+    const ModelRoute route = RouteForIndex(currentModelIndex_, remoteModels_);
+    wxString text;
+    if (!pendingImages_.empty()
+        && ImageInputFor(route, ImageInput::Inline) == ImageInput::None)
+        text = wxString::FromUTF8("\xE2\x9A\xA0 ") + ModelLabelForId(route.RecordId())
+               + " can't see images. Pick a model with vision.";
+    if (text == imageWarning_->GetLabelText()) return;
+    imageWarning_->SetLabelText(text);
+    if (const int w = imageWarning_->GetContainingSizer()->GetSize().x; w > 0 && !text.empty())
+        imageWarning_->Wrap(w);
+    imageWarning_->Show(!text.empty());
+    imageWarning_->GetContainingSizer()->Layout();
 }
 
 void ChatFrame::RemovePendingImageByHash(const std::string& hash) {
@@ -3114,6 +3168,7 @@ void ChatFrame::RestoreCanvasFromHistory() {
                     // Find the matching tool result. It should be in the next
                     // few messages with role=tool and matching tool_call_id.
                     std::string result;
+                    const nlohmann::json* viewed = nullptr;
                     for (size_t j = i + 1; j < t.history.size(); ++j) {
                         const auto& r = t.history[j];
                         if (r.value("role", std::string{}) != "tool") continue;
@@ -3121,9 +3176,11 @@ void ChatFrame::RestoreCanvasFromHistory() {
                         if (r.contains("content") && r["content"].is_string()) {
                             result = r["content"].get<std::string>();
                         }
+                        if (r.contains("images") && r["images"].is_array()) viewed = &r["images"];
                         break;
                     }
                     RenderToolBlock(t, name, args, result, StringField(tc, "thread"));
+                    if (viewed) EmitImageBlocks(t, *viewed);
                 }
             }
             continue;
@@ -3169,6 +3226,7 @@ void ChatFrame::PickModel(int modelIndex) {
         Preferences::SetLocalModel(remoteModels_.local[i].id,
                                    remoteModels_.local[i].contextWindow);
     Preferences::SetLastModelIndex(modelIndex);
+    UpdateImageWarning();
 }
 
 void ChatFrame::RebuildModelChoice() {
@@ -3241,6 +3299,7 @@ void ChatFrame::FetchLocalModelsAsync() {
             // On failure too: a server that is down offers no models.
             MergeLocalModels(remoteModels_.local, std::move(result.models));
             RebuildModelChoice();
+            UpdateImageWarning();
         });
     });
 }
@@ -4931,6 +4990,12 @@ void ChatFrame::EmitImageBlock(Thread& t, const std::string& hash, const std::st
     if (Shown(t)) canvas_->AddBlock(MakeImageBlock(hash, mime, name));
 }
 
+void ChatFrame::EmitImageBlocks(Thread& t, const nlohmann::json& images) {
+    for (const auto& img : images)
+        EmitImageBlock(t, StringField(img, "sha256"), StringField(img, "mime"),
+                       StringField(img, "name"));
+}
+
 std::unique_ptr<MdStream> ChatFrame::MakeMdStream(Thread& t) {
     return std::make_unique<MdStream>([this, &t](Block b) {
         if (Shown(t)) canvas_->AddBlock(std::move(b));
@@ -5088,37 +5153,25 @@ void ChatFrame::DoSendActualRequest(Thread& t) {
         }
     }
 
-    // Convert stored image attachments into an ask_vision hint for the
-    // (text-only) chat model. The bytes live in the sidecar store; the model
-    // can't see them inline, so we point it at the blob path and ask it to
-    // use ask_vision. The `images` field is stripped from the wire message.
-    for (auto& m : messages) {
-        if (!m.is_object() || m.value("role", std::string{}) != "user"
-            || !m.contains("images") || !m["images"].is_array()) {
-            continue;
-        }
-        std::string note =
-            "\n\n[The user attached image(s). They are stored at these paths "
-            "and must be analyzed with the ask_vision tool:";
-        for (const auto& img : m["images"]) {
-            if (!img.is_object()) continue;
-            std::string hash = img.value("sha256", std::string{});
-            std::string mime = img.value("mime", "image/png");
-            std::string name = img.value("name", std::string{});
-            std::string path = ImageStore::PathFor(hash, mime);
-            if (path.empty()) continue;
-            note += "\n  - " + path;
-            if (!name.empty()) note += " (" + name + ")";
-        }
-        note += "\nUse ask_vision on each path to see them.]";
-
-        std::string content = m.value("content", std::string{});
-        m["content"] = content + note;
-        m.erase("images");
+    // The model gets the stored images themselves, or notes saying where they
+    // are. Either way a message's `images` stays off the wire.
+    t.imageInput = ImageInputFor(route, t.imageFallback);
+    t.sentImages = t.sentToolImages = false;
+    int imageTokens = 0;
+    if (IsInline(t.imageInput)) {
+        imageTokens = SelectInlineImages(messages, route.contextWindow);
+        t.sentImages = imageTokens > 0;
+        t.sentToolImages = std::ranges::any_of(messages, [](const nlohmann::json& m) {
+            return StringField(m, "role") == "tool" && m.contains("images")
+                   && !m["images"].empty();
+        });
+    } else {
+        ImagesAsNotes(messages, t.imageInput);
     }
 
     if (route.local) {
-        messages = LocalWireMessages(messages, kToolCallArgsMaxChars);
+        messages = LocalWireMessages(messages, kToolCallArgsMaxChars,
+                                     t.imageInput != ImageInput::InlineAfterTools);
         if (route.url.empty() || route.model.empty()) {
             HandleCompletion(t, "No local model server is set up. Add its address in "
                                 "Settings (gear icon), or pick another model.");
@@ -5143,7 +5196,7 @@ void ChatFrame::DoSendActualRequest(Thread& t) {
     // fits the model context. The API reserves max_tokens against the window
     // even when the completion doesn't use it. Use chars/3 (real ratio is
     // ~3.3); the overflow trigger + provider-400 recovery are the backstops.
-    int promptTokens = EstimatePromptTokens(messages);
+    int promptTokens = EstimatePromptTokens(messages) + imageTokens;
     int maxTokens = route.maxTokens;
     if (route.provider == Preferences::Provider::DeepSeek && route.needsApiKey
         && Preferences::GetReasoningEffort() == "max") {
@@ -5166,7 +5219,7 @@ void ChatFrame::DoSendActualRequest(Thread& t) {
     req["max_tokens"] = maxTokens;
     req["messages"] = std::move(messages);
     req["tools"] = GetToolDefinitions(Preferences::GetEnableGritHistory(),
-                                      /*subagent=*/!t.parent.empty());
+                                      /*subagent=*/!t.parent.empty(), t.imageInput);
     // DeepSeek thinking effort ("high" is the API default; "max" is opt-in
     // from Settings).
     if (route.provider == Preferences::Provider::DeepSeek && route.needsApiKey) {
@@ -5368,6 +5421,25 @@ void ChatFrame::OnStreamDone(Thread& t, WebResponse resp) {
                 return;
             }
         }
+
+        // A server that takes no images in tool results, or none at all after
+        // all: send them another way. Refused either way, it wasn't them.
+        const bool refused = !resp.networkError
+                             && (resp.status == 400 || resp.status == 413 || resp.status == 415
+                                 || resp.status == 422 || resp.status == 500);
+        if (refused && t.sentToolImages && t.imageInput == ImageInput::Inline) {
+            t.imageFallback = ImageInput::InlineAfterTools;
+            DoSendActualRequest(t);
+            return;
+        }
+        if (refused && t.sentImages && IsInline(t.imageInput)) {
+            t.imageFallback = ImageInput::AskVision;
+            RenderErrorBlock(t, "The local server refused the images in this conversation. "
+                                "The model will look at them one at a time instead.");
+            DoSendActualRequest(t);
+            return;
+        }
+        if (refused) t.imageFallback = ImageInput::Inline;
 
         // No-key free model that stopped responding: the transport failed
         // (timeout, reset, closed mid-stream, unreachable, …). Show a friendly
@@ -5584,7 +5656,8 @@ void ChatFrame::HandleCompletion(Thread& t, const wxString& errorIfFailed,
         vision.localServer = Preferences::GetLocalServer();
         vision.localModel = LocalIdFromRecord(t.requestModel);
         const auto m = std::ranges::find(remoteModels_.local, vision.localModel, &LocalModel::id);
-        vision.localTextOnly = m != remoteModels_.local.end() && m->textOnly;
+        vision.localTextOnly =
+            m != remoteModels_.local.end() && m->vision == LocalModel::Vision::No;
     }
     // History search leaves out this thread (it's in context), unless
     // compaction summarised part of it away: then its old turns are worth
@@ -5594,29 +5667,35 @@ void ChatFrame::HandleCompletion(Thread& t, const wxString& errorIfFailed,
     });
     ++t.gen;
     t.toolWorker = std::thread([this, jobs, token, cwd = t.cwd, enableGrit, vision,
+                                showImages = IsInline(t.imageInput),
                                 searchExclude = compacted ? std::string() : t.id,
                                 id = t.id, gen = t.gen]() {
         std::vector<ToolBatchEntry> results;
         results.reserve(jobs->size());
         for (auto& job : *jobs) {
             std::string r;
+            nlohmann::json images = nlohmann::json::array();
             if (token->cancelled.load()) {
                 r = "[cancelled]";
             } else if (!job.parseError.empty()) {
                 r = std::move(job.parseError);
             } else {
                 r = DispatchTool(job.name, job.argsParsed, token.get(),
-                                 &memory_, cwd, enableGrit, searchExclude, vision);
+                                 &memory_, cwd, enableGrit, searchExclude, vision,
+                                 showImages ? &images : nullptr);
             }
             results.push_back({std::move(job.id), std::move(job.name),
-                               std::move(job.argsJson), std::move(r)});
+                               std::move(job.argsJson), std::move(r),
+                               std::move(images)});
         }
         CallAfter([this, id, gen, results = std::move(results)]() mutable {
             Thread* t = Find(id, gen);
             if (!t) return;
             for (auto& r : results) {
                 auto e = std::ranges::find(t->toolBatch, r.id, &ToolBatchEntry::id);
-                if (e != t->toolBatch.end()) e->result = std::move(r.result);
+                if (e == t->toolBatch.end()) continue;
+                e->result = std::move(r.result);
+                e->images = std::move(r.images);
             }
             t->toolWorkerRunning = false;
             OnToolBatchDone(*t);
@@ -5651,6 +5730,10 @@ void ChatFrame::OnToolBatchDone(Thread& t) {
             {"name", r.name},
             {"content", std::move(r.result)},
         });
+        if (!r.images.empty()) {
+            EmitImageBlocks(t, r.images);
+            t.history.back()["images"] = std::move(r.images);
+        }
     }
     t.toolBatch.clear();
 
@@ -6122,7 +6205,10 @@ bool ChatFrame::MaybeCompactThenSend(Thread& t) {
     // ~contextWindow (≈980K for DeepSeek) instead of the old 150K head budget,
     // so compaction fires ~7x less often.
     nlohmann::json view = BuildModelView(t);
-    int viewTokens = EstimatePromptTokens(view);
+    int viewTokens = 0;
+    if (IsInline(ImageInputFor(route, t.imageFallback)))
+        viewTokens = SelectInlineImages(view, route.contextWindow);
+    viewTokens += EstimatePromptTokens(view);
     if (viewTokens < usable) return false;
 
     RunSummaryThenSend(t, splitIdx);
@@ -6218,6 +6304,7 @@ void ChatFrame::RunSummaryThenSend(Thread& t, int splitIdx) {
             const auto& c = m["content"].get_ref<const std::string&>();
             if (!c.empty()) { headText += c; headText += '\n'; }
         }
+        headText += ImageLines(m);
         if (m.contains("tool_calls") && m["tool_calls"].is_array()) {
             for (const auto& tc : m["tool_calls"]) {
                 if (!tc.is_object() || !tc.contains("function")) continue;
@@ -6264,6 +6351,7 @@ void ChatFrame::RunSummaryThenSend(Thread& t, int splitIdx) {
         "  - Results of commands run (build pass/fail, test outcomes, error messages).\n"
         "  - Open questions, blockers, and what should happen next.\n"
         "  - Any user preferences, constraints, or corrections given.\n"
+        "  - Paths of images that may need another look, and what they showed.\n"
         "If a previous summary is provided, UPDATE and EXTEND it with the new "
         "content rather than summarizing from scratch; preserve details already "
         "in the previous summary. Write a compact past-tense narrative. Do not "

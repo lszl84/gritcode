@@ -112,8 +112,10 @@ struct MCPCallbacks {
     // {started: false, reason: "streaming"} while a turn is in flight.
     std::function<nlohmann::json()> play;
 
-    // Put `text` in the input box without sending it, as typing would.
-    std::function<nlohmann::json(const std::string& text)> setInput;
+    // Put `text` in the input box without sending it, as typing would, and
+    // attach the image files `images`, as dropping them on the window would.
+    std::function<nlohmann::json(const std::string& text,
+                                 const std::vector<std::string>& images)> setInput;
 
     // Toggle a side panel ("editor", "import" or "threads") as its toolbar
     // button would, then return getPanes().

@@ -1013,7 +1013,7 @@ bool IsWriteTool(const std::string& name) {
     return name == "write_file" || name == "edit_file" || name == "run_project";
 }
 
-nlohmann::json GetToolDefinitions(bool includeGritHistory, bool subagent) {
+nlohmann::json GetToolDefinitions(bool includeGritHistory, bool subagent, ImageInput images) {
     using J = nlohmann::json;
     J tools = J::array();
 
@@ -1077,7 +1077,16 @@ nlohmann::json GetToolDefinitions(bool includeGritHistory, bool subagent) {
          {"properties", {{"url", StrParam("Absolute URL (https assumed if scheme is omitted).")}}},
          {"required", {"url"}}}));
 
-    tools.push_back(ToolDef(
+    if (IsInline(images)) tools.push_back(ToolDef(
+        "view_image",
+        "Look at a local image file (screenshot, chart, photo, etc.): the image "
+        "itself is added to the conversation. Use it for any image you need to "
+        "see, including ones you just created.",
+        {{"type", "object"},
+         {"properties", {{"path", StrParam("Path to the image file (png/jpg/gif/webp).")}}},
+         {"required", {"path"}}}));
+
+    if (images == ImageInput::AskVision) tools.push_back(ToolDef(
         "ask_vision",
         "Analyze a local image (screenshot, chart, photo, etc.) using a "
         "vision model and return a textual description. Use this to "
@@ -1389,7 +1398,8 @@ std::string DispatchTool(const std::string& name, const nlohmann::json& args,
                          const std::string& currentCwd,
                          bool enableGritHistory,
                          const std::string& threadId,
-                         const VisionRoute& vision) {
+                         const VisionRoute& vision,
+                         nlohmann::json* images) {
     if (token && token->cancelled.load()) return "[cancelled]";
     try {
         if (name == "read_file")     return CapOutput(ToolReadFile(args, currentCwd));
@@ -1400,6 +1410,16 @@ std::string DispatchTool(const std::string& name, const nlohmann::json& args,
         if (name == "web_fetch")     return ToolWebFetch(args);   // already capped
         if (name == "ask_vision")
             return CapOutput(ToolAskVision(args, currentCwd, vision));
+        if (name == "view_image") {
+            if (!images)
+                return vision.localTextOnly
+                           ? "Error: this model can't see images; it takes only text."
+                           : "Error: view_image isn't available with this model. Use "
+                             "ask_vision with the same path.";
+            const std::string path = GetStringArg(args, "path");
+            if (path.empty()) return "Error: missing 'path' argument";
+            return ViewImage(ResolvePath(path, currentCwd), *images);
+        }
 
         if (name == "web_search")    return ToolWebSearch(args);  // already capped
         if (name == "grit_history_search" || name == "grit_history_fetch") {

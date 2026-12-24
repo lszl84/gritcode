@@ -45,6 +45,13 @@ def text_of(message):
     return content
 
 
+def images_of(message):
+    """The image data URLs in a message's content."""
+    content = message.get("content")
+    return [part["image_url"]["url"] for part in content
+            if part["type"] == "image_url"] if isinstance(content, list) else []
+
+
 def reply_for(messages):
     """The delta of the reply: {"content": ...} or {"tool_calls": [...]}."""
     last = messages[-1]
@@ -89,6 +96,7 @@ class Handler(BaseHTTPRequestHandler):
     paths = []     # and the path it was posted to
     auths = []     # and its Authorization header, or None
     gets = []      # the path of every GET (a provider's model list)
+    refuse_images = ()  # roles whose messages may hold no images (HTTP 400)
     models = {}    # model lists by GET path; any other path answers 404
 
     def do_GET(self):
@@ -123,6 +131,13 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
                 self.wfile.write(b'{"error": {"message": "fake model: scripted failure"}}')
+                return
+            if request.get("stream") and any(m["role"] in Handler.refuse_images
+                                             and images_of(m) for m in messages):
+                self.send_response(400)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"error": {"message": "fake model: no images here"}}')
                 return
             if not request.get("stream"):  # ask_vision: one JSON completion
                 message = dict(reply_for(messages), role="assistant")

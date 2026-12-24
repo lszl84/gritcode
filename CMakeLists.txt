@@ -247,6 +247,7 @@ set(SRCS
     src/local_models.cpp
     src/session_store.cpp
     src/image_store.cpp
+    src/model_images.cpp
     src/syntax.cpp
     src/omarchy_theme.cpp
     src/hyprland.cpp

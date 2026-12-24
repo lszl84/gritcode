@@ -19,7 +19,8 @@ struct WebCancelToken;
 struct LocalModel {
     std::string id;
     int contextWindow = 0;  // tokens; 0 when the server doesn't say
-    bool textOnly = false;  // the server says it takes no images
+    // Whether it takes images; Unknown when the server doesn't say.
+    enum class Vision { Unknown, Yes, No } vision = Vision::Unknown;
     // In the server's latest list. One that no longer is keeps its place, so
     // an index into the list names the same model for as long as the app runs.
     bool listed = true;
@@ -60,8 +61,11 @@ bool IsLocalRecordId(const std::string& recorded);
 std::string LocalIdFromRecord(const std::string& recorded);
 
 // Request messages as local servers take them, from gritcode's own: only the
-// standard fields, text for every `content`, and tool call arguments that
+// standard fields, a `content` in every message, and tool call arguments that
 // are always a JSON object, with strings over `maxArgChars` shortened.
 // Servers parse the arguments for the chat template and refuse the whole
-// request when one doesn't parse.
-nlohmann::json LocalWireMessages(const nlohmann::json& messages, size_t maxArgChars);
+// request when one doesn't parse. A message's `images` (see model_images.h)
+// become part of its content; with !imagesInToolResults those of tool results
+// go into a user message after them.
+nlohmann::json LocalWireMessages(const nlohmann::json& messages, size_t maxArgChars,
+                                 bool imagesInToolResults = true);
