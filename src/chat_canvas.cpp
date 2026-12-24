@@ -216,6 +216,36 @@ bool SameStyle(const InlineRun& a, const InlineRun& b) {
     return a.bold == b.bold && a.italic == b.italic && a.code == b.code && a.link == b.link;
 }
 
+// wxDC::GetPartialTextExtents for a string of any length. On macOS its time
+// grows with the square of the length (a 60,000-character line froze the app
+// for over half a minute), so a long string is measured in pieces, cut at a
+// space where one is near. A cut elsewhere can put the characters after it a
+// pixel off, which callers don't notice: they compare nearby positions.
+void PartialExtents(wxDC& dc, const wxString& s, wxArrayInt& parts) {
+    constexpr size_t kPiece = 256;
+    constexpr size_t kLookBack = 64;
+    if (s.size() <= kPiece) {
+        dc.GetPartialTextExtents(s, parts);
+        return;
+    }
+    parts.Empty();
+    parts.Alloc(s.size());
+    int base = 0;
+    for (size_t pos = 0; pos < s.size();) {
+        size_t end = std::min(pos + kPiece, s.size());
+        if (end < s.size()) {
+            for (size_t k = end; k > end - kLookBack; --k) {
+                if (s[k - 1] == ' ') { end = k; break; }
+            }
+        }
+        wxArrayInt piece;
+        dc.GetPartialTextExtents(s.Mid(pos, end - pos), piece);
+        for (int x : piece) parts.Add(base + x);
+        if (!piece.empty()) base += piece.back();
+        pos = end;
+    }
+}
+
 enum {
     ID_ANIM_TIMER = wxID_HIGHEST + 1,
     ID_RESIZE_TIMER,
@@ -539,9 +569,9 @@ void ChatCanvas::MeasExtent(wxDC& dc, const wxString& s, wxCoord* w, wxCoord* h)
 }
 
 void ChatCanvas::MeasPartial(wxDC& dc, const wxString& s, wxArrayInt& parts) const {
-    if (!perf_log::Enabled()) { dc.GetPartialTextExtents(s, parts); return; }
+    if (!perf_log::Enabled()) { PartialExtents(dc, s, parts); return; }
     auto t0 = std::chrono::steady_clock::now();
-    dc.GetPartialTextExtents(s, parts);
+    PartialExtents(dc, s, parts);
     auto d = std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::steady_clock::now() - t0).count();
     partialUs_ += d; ++partialCalls_;
