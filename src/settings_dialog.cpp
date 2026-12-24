@@ -1,18 +1,23 @@
 #include "settings_dialog.h"
 #include "claude_agent.h"
+#include "local_models.h"
 #include "preferences.h"
+#include <wx/button.h>
 #include <wx/sizer.h>
 #include <wx/stattext.h>
 #include <wx/hyperlink.h>
 #include <wx/msgdlg.h>
+#include <wx/notebook.h>
+#include <wx/panel.h>
+#include <algorithm>
 #include <cstdlib>
 #include <mutex>
 #include <thread>
 
-// Handoff between the dialog and its background Claude Code lookup. The
-// lookup can outlive the dialog, so it reports through `target`, which the
-// dialog clears (under `mu`) when it closes.
-struct ClaudeProbeState {
+// Handoff between the dialog and its background lookups. A lookup can
+// outlive the dialog, so it reports through `target`, which the dialog clears
+// (under `mu`) when it closes.
+struct SettingsProbeState {
     std::mutex mu;
     SettingsDialog* target = nullptr;
 };
@@ -30,50 +35,41 @@ const EffortLevel kClaudeEfforts[] = {
     {"high", "High"}, {"xhigh", "Extra high"}, {"max", "Max"},
 };
 
+// Choices for the most context to use with a local model; 0 goes by what the
+// server reports.
+struct ContextLimit {
+    int tokens;
+    const char* label;
+};
+const ContextLimit kContextLimits[] = {
+    {0, "Automatic"}, {32'768, "32K"}, {65'536, "64K"}, {131'072, "128K"}, {262'144, "256K"},
+};
+
+constexpr int kMargin = 12;
+
 }  // namespace
 
-SettingsDialog::SettingsDialog(wxWindow* parent)
+SettingsDialog::SettingsDialog(wxWindow* parent, Page page)
     : wxDialog(parent, wxID_ANY, "Settings",
                wxDefaultPosition, wxDefaultSize,
-               wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER) {
+               wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER),
+      probe_(std::make_shared<SettingsProbeState>()) {
+    probe_->target = this;
 
     auto* outer = new wxBoxSizer(wxVERTICAL);
+    book_ = new wxNotebook(this, wxID_ANY);
+    outer->Add(book_, 1, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, kMargin);
 
-    // ---- DeepSeek section ----
-    auto* heading = new wxStaticText(this, wxID_ANY, "DeepSeek");
-    wxFont hf = heading->GetFont();
-    hf.MakeBold();
-    heading->SetFont(hf);
-    outer->Add(heading, 0, wxLEFT | wxRIGHT | wxTOP, 12);
-
-    AddKeyField(outer, Preferences::Provider::DeepSeek,
+    // ---- DeepSeek ----
+    wxWindow* tab = nullptr;
+    wxSizer* sizer = AddPage(tab, "DeepSeek");
+    AddKeyField(tab, sizer, Preferences::Provider::DeepSeek, "API key:",
                 "Get an API key at platform.deepseek.com",
                 "https://platform.deepseek.com/");
 
-    // Snapshot the keyring health so the hint is consistent for the
-    // lifetime of this dialog instance (even if the daemon state changes
-    // mid-session, which it normally shouldn't).
-    keyringWasBroken_ = Preferences::IsKeyringBroken();
-
-    hint_ = new wxStaticText(this, wxID_ANY, "");
-    wxFont smaller = hint_->GetFont();
-    smaller.SetPointSize(smaller.GetPointSize() - 1);
-    hint_->SetFont(smaller);
-
-    if (keyringWasBroken_) {
-        hint_->SetLabel(
-            "System keyring not fully initialized - "
-            "known issue on some Debian-based systems on first login.\n"
-            "Keys will be stored in the application settings file\n"
-            "(~/.gritcode/gritcode.conf) in plaintext.");
-    } else {
-        hint_->SetLabel("API keys are stored securely in your system keyring.");
-    }
-    outer->Add(hint_, 0, wxLEFT | wxRIGHT | wxTOP, 12);
-
     auto* effortRow = new wxBoxSizer(wxHORIZONTAL);
-    auto* effortLabel = new wxStaticText(this, wxID_ANY, "Reasoning effort:");
-    effortChoice_ = new wxChoice(this, wxID_ANY);
+    auto* effortLabel = new wxStaticText(tab, wxID_ANY, "Reasoning effort:");
+    effortChoice_ = new wxChoice(tab, wxID_ANY);
     effortChoice_->Append("High");
     effortChoice_->Append("Max");
     // The best size of a choice with short labels is too narrow on macOS
@@ -87,61 +83,55 @@ SettingsDialog::SettingsDialog(wxWindow* parent)
         "uses more reasoning tokens.");
     effortRow->Add(effortLabel, 0, wxALIGN_CENTER_VERTICAL);
     effortRow->Add(effortChoice_, 0, wxALIGN_CENTER_VERTICAL | wxLEFT, 8);
-    outer->Add(effortRow, 0, wxLEFT | wxRIGHT | wxTOP, 12);
+    sizer->Add(effortRow, 0, wxLEFT | wxRIGHT | wxTOP, kMargin);
+    sizer->AddSpacer(kMargin);
 
-    // ---- Mistral section ----
-    auto* mistralHeading = new wxStaticText(this, wxID_ANY, "Mistral");
-    mistralHeading->SetFont(hf);
-    outer->Add(mistralHeading, 0, wxLEFT | wxRIGHT | wxTOP, 12);
-
-    AddKeyField(outer, Preferences::Provider::Mistral,
+    // ---- Mistral ----
+    sizer = AddPage(tab, "Mistral");
+    AddKeyField(tab, sizer, Preferences::Provider::Mistral, "API key:",
                 "Get an API key at console.mistral.ai",
                 "https://console.mistral.ai/api-keys");
 
-    mistralEuCb_ = new wxCheckBox(this, wxID_ANY, "Use Mistral's EU endpoint");
+    mistralEuCb_ = new wxCheckBox(tab, wxID_ANY, "Use Mistral's EU endpoint");
     mistralEuCb_->SetValue(Preferences::GetMistralEuEndpoint());
     mistralEuCb_->SetToolTip(
         "Sends Mistral requests to api.eu.mistral.ai, which runs the model in "
         "data centres in EU and EFTA countries. Mistral bills this endpoint "
         "10% more and serves only the models hosted there. When off, requests "
         "go to the global endpoint, where Mistral commits to no location.");
-    outer->Add(mistralEuCb_, 0, wxLEFT | wxRIGHT | wxTOP, 12);
+    sizer->Add(mistralEuCb_, 0, wxLEFT | wxRIGHT | wxTOP, kMargin);
+    sizer->AddSpacer(kMargin);
 
-    // ---- Claude section ----
-    auto* claudeHeading = new wxStaticText(this, wxID_ANY, "Claude");
-    wxFont chf = claudeHeading->GetFont();
-    chf.MakeBold();
-    claudeHeading->SetFont(chf);
-    outer->Add(claudeHeading, 0, wxLEFT | wxRIGHT | wxTOP, 12);
+    // ---- Claude ----
+    sizer = AddPage(tab, "Claude");
+    wxFont smaller = GetFont();
+    smaller.SetPointSize(smaller.GetPointSize() - 1);
 
     // Gritcode drives the user's own Claude Code install and never handles
     // Claude credentials, so sign-in happens in Claude Code itself.
-    auto* claudeInfo = new wxStaticText(this, wxID_ANY,
+    auto* claudeInfo = new wxStaticText(tab, wxID_ANY,
         "Uses your installed Claude Code (the claude command).\n"
         "Sign in by running claude in a terminal first.");
-    claudeInfo->SetFont(smaller);
-    outer->Add(claudeInfo, 0, wxLEFT | wxRIGHT | wxTOP, 12);
+    sizer->Add(claudeInfo, 0, wxLEFT | wxRIGHT | wxTOP, kMargin);
 
     // Filled in by OnClaudeProbed. Ellipsized so a long install path can't
     // widen the dialog after it is already on screen.
-    claudeStatus_ = new wxStaticText(this, wxID_ANY,
+    claudeStatus_ = new wxStaticText(tab, wxID_ANY,
         wxString::FromUTF8("Looking for Claude Code\xE2\x80\xA6"),
         wxDefaultPosition, wxDefaultSize,
         wxST_NO_AUTORESIZE | wxST_ELLIPSIZE_MIDDLE);
     claudeStatus_->SetFont(smaller);
-    claudeInstallLink_ = new wxHyperlinkCtrl(this, wxID_ANY,
+    claudeInstallLink_ = new wxHyperlinkCtrl(tab, wxID_ANY,
         "Claude Code not found - install it",
         "https://code.claude.com/docs/en/setup");
     claudeInstallLink_->Hide();
-    outer->AddSpacer(4);
-    outer->Add(claudeStatus_, 0, wxEXPAND | wxLEFT | wxRIGHT, 12);
-    outer->Add(claudeInstallLink_, 0, wxLEFT | wxRIGHT, 12);
+    sizer->AddSpacer(4);
+    sizer->Add(claudeStatus_, 0, wxEXPAND | wxLEFT | wxRIGHT, kMargin);
+    sizer->Add(claudeInstallLink_, 0, wxLEFT | wxRIGHT, kMargin);
 
     auto* claudeEffortRow = new wxBoxSizer(wxHORIZONTAL);
-    auto* claudeEffortLabel = new wxStaticText(this, wxID_ANY, "Effort:");
-    // Same label width as DeepSeek's, so the two effort dropdowns line up.
-    claudeEffortLabel->SetMinSize(effortLabel->GetBestSize());
-    claudeEffortChoice_ = new wxChoice(this, wxID_ANY);
+    auto* claudeEffortLabel = new wxStaticText(tab, wxID_ANY, "Effort:");
+    claudeEffortChoice_ = new wxChoice(tab, wxID_ANY);
     const wxString currentEffort = Preferences::GetClaudeEffort();
     int effortSel = 0;
     for (int i = 0; i < (int)(sizeof(kClaudeEfforts) / sizeof(kClaudeEfforts[0])); ++i) {
@@ -156,16 +146,14 @@ SettingsDialog::SettingsDialog(wxWindow* parent)
         "but are slower and use more of your Claude usage.");
     claudeEffortRow->Add(claudeEffortLabel, 0, wxALIGN_CENTER_VERTICAL);
     claudeEffortRow->Add(claudeEffortChoice_, 0, wxALIGN_CENTER_VERTICAL | wxLEFT, 8);
-    outer->Add(claudeEffortRow, 0, wxLEFT | wxRIGHT | wxTOP, 12);
+    sizer->Add(claudeEffortRow, 0, wxLEFT | wxRIGHT | wxTOP, kMargin);
+    sizer->AddSpacer(kMargin);
 
-    // ---- Agent tools section ----
-    auto* toolsHeading = new wxStaticText(this, wxID_ANY, "Agent tools");
-    wxFont thf = toolsHeading->GetFont();
-    thf.MakeBold();
-    toolsHeading->SetFont(thf);
-    outer->Add(toolsHeading, 0, wxLEFT | wxRIGHT | wxTOP, 12);
+    AddLocalPage();
 
-    gritHistoryCb_ = new wxCheckBox(this, wxID_ANY,
+    // ---- Agent tools ----
+    sizer = AddPage(tab, "Tools");
+    gritHistoryCb_ = new wxCheckBox(tab, wxID_ANY,
         "Enable Grit History tools");
     gritHistoryCb_->SetValue(Preferences::GetEnableGritHistory());
     // The explanation lives in a tooltip: as a static label it set the
@@ -174,14 +162,32 @@ SettingsDialog::SettingsDialog(wxWindow* parent)
         "Lets the agent search your past gritcode sessions across projects "
         "(grit_history_search/fetch). Turn off for self-contained sessions "
         "that can be exported and shared without referencing your other work.");
-    outer->Add(gritHistoryCb_, 0, wxLEFT | wxRIGHT | wxTOP, 12);
+    sizer->Add(gritHistoryCb_, 0, wxLEFT | wxRIGHT | wxTOP, kMargin);
+    sizer->AddSpacer(kMargin);
 
-    outer->AddStretchSpacer(1);
+    // ---- Where keys go, for every tab with one ----
+    // Snapshot the keyring health so the hint is consistent for the
+    // lifetime of this dialog instance (even if the daemon state changes
+    // mid-session, which it normally shouldn't).
+    keyringWasBroken_ = Preferences::IsKeyringBroken();
+    hint_ = new wxStaticText(this, wxID_ANY, "");
+    hint_->SetFont(smaller);
+    if (keyringWasBroken_) {
+        hint_->SetLabel(
+            "System keyring not fully initialized - "
+            "known issue on some Debian-based systems on first login.\n"
+            "Keys will be stored in the application settings file\n"
+            "(~/.gritcode/gritcode.conf) in plaintext.");
+    } else {
+        hint_->SetLabel("API keys are stored securely in your system keyring.");
+    }
+    outer->Add(hint_, 0, wxLEFT | wxRIGHT | wxTOP, kMargin);
 
     // ---- Buttons ----
     auto* btns = CreateButtonSizer(wxOK | wxCANCEL);
-    if (btns) outer->Add(btns, 0, wxEXPAND | wxALL, 12);
+    if (btns) outer->Add(btns, 0, wxEXPAND | wxALL, kMargin);
 
+    book_->SetSelection((size_t)page);
     SetSizerAndFit(outer);
     SetMinSize(GetSize());
 
@@ -195,12 +201,75 @@ SettingsDialog::SettingsDialog(wxWindow* parent)
     }
 
     StartClaudeProbe();
+    if (!localServer_->IsEmpty()) CheckLocalServer();
 }
 
-void SettingsDialog::AddKeyField(wxSizer* outer, Preferences::Provider provider,
+wxSizer* SettingsDialog::AddPage(wxWindow*& page, const wxString& title) {
+    page = new wxPanel(book_);
+    auto* sizer = new wxBoxSizer(wxVERTICAL);
+    page->SetSizer(sizer);
+    book_->AddPage(page, title);
+    return sizer;
+}
+
+void SettingsDialog::AddLocalPage() {
+    wxWindow* tab = nullptr;
+    wxSizer* sizer = AddPage(tab, "Local");
+    auto* info = new wxStaticText(tab, wxID_ANY,
+        "Models on your own machine or network, from any server with an\n"
+        "OpenAI-compatible API: oMLX, LM Studio, llama.cpp, Ollama, vLLM.");
+    sizer->Add(info, 0, wxLEFT | wxRIGHT | wxTOP, kMargin);
+
+    sizer->Add(new wxStaticText(tab, wxID_ANY, "Server address:"), 0,
+               wxLEFT | wxRIGHT | wxTOP, kMargin);
+    auto* row = new wxBoxSizer(wxHORIZONTAL);
+    localServer_ = new wxTextCtrl(tab, wxID_ANY,
+                                  wxString::FromUTF8(Preferences::GetLocalServer()));
+    localServer_->SetHint("localhost:8080");
+    auto* check = new wxButton(tab, wxID_ANY, "Check");
+    check->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { CheckLocalServer(); });
+    row->Add(localServer_, 1, wxALIGN_CENTER_VERTICAL);
+    row->Add(check, 0, wxALIGN_CENTER_VERTICAL | wxLEFT, 8);
+    sizer->Add(row, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, kMargin);
+
+    // Ellipsized, with the whole text in its tooltip: see claudeStatus_.
+    localStatus_ = new wxStaticText(tab, wxID_ANY, " ", wxDefaultPosition, wxDefaultSize,
+                                    wxST_NO_AUTORESIZE | wxST_ELLIPSIZE_END);
+    wxFont smaller = GetFont();
+    smaller.SetPointSize(smaller.GetPointSize() - 1);
+    localStatus_->SetFont(smaller);
+    sizer->AddSpacer(4);
+    sizer->Add(localStatus_, 0, wxEXPAND | wxLEFT | wxRIGHT, kMargin);
+
+    AddKeyField(tab, sizer, Preferences::Provider::Local, "API key, if your server asks for one:");
+
+    auto* limitRow = new wxBoxSizer(wxHORIZONTAL);
+    localLimitChoice_ = new wxChoice(tab, wxID_ANY);
+    const int current = Preferences::GetLocalContextLimit();
+    int sel = 0;
+    for (const ContextLimit& l : kContextLimits) {
+        const int i = localLimitChoice_->Append(l.label);
+        if (l.tokens == current) sel = i;
+    }
+    localLimitChoice_->SetSelection(sel);
+    localLimitChoice_->SetMinSize(FromDIP(wxSize(110, -1)));
+    localLimitChoice_->SetToolTip(
+        "How much of a conversation the model gets before gritcode summarizes "
+        "the older part. Automatic uses the context size the server reports, "
+        "or 32K when it reports none. Set a limit when the model gets slow or "
+        "runs out of memory in long threads, and no more than the context "
+        "size your server is set to.");
+    limitRow->Add(new wxStaticText(tab, wxID_ANY, "Context limit:"), 0, wxALIGN_CENTER_VERTICAL);
+    limitRow->Add(localLimitChoice_, 0, wxALIGN_CENTER_VERTICAL | wxLEFT, 8);
+    sizer->Add(limitRow, 0, wxLEFT | wxRIGHT | wxTOP, kMargin);
+    sizer->AddSpacer(kMargin);
+}
+
+void SettingsDialog::AddKeyField(wxWindow* page, wxSizer* sizer,
+                                 Preferences::Provider provider, const wxString& label,
                                  const wxString& linkLabel, const wxString& linkUrl) {
-    auto* keyLabel = new wxStaticText(this, wxID_ANY, "API key:");
-    outer->Add(keyLabel, 0, wxLEFT | wxRIGHT | wxTOP, 12);
+    auto* keyLabel = new wxStaticText(page, wxID_ANY, label);
+    sizer->Add(keyLabel, 0, wxLEFT | wxRIGHT | wxTOP, kMargin);
 
     auto* keyRow = new wxBoxSizer(wxHORIZONTAL);
     // Pre-fill with the existing key so the user can see they have one set
@@ -209,33 +278,32 @@ void SettingsDialog::AddKeyField(wxSizer* outer, Preferences::Provider provider,
     if (existing.IsEmpty()) existing = Preferences::GetApiKeyPlaintext(provider);
     KeyField field{provider};
     field.hadKey = !existing.IsEmpty();
-    field.ctrl = new wxTextCtrl(this, wxID_ANY, existing,
+    field.ctrl = new wxTextCtrl(page, wxID_ANY, existing,
                                 wxDefaultPosition, FromDIP(wxSize(380, -1)),
                                 wxTE_PASSWORD);
-    field.show = new wxCheckBox(this, wxID_ANY, "Show");
+    field.show = new wxCheckBox(page, wxID_ANY, "Show");
     keyRow->Add(field.ctrl, 1, wxALIGN_CENTER_VERTICAL);
     keyRow->Add(field.show, 0, wxALIGN_CENTER_VERTICAL | wxLEFT, 8);
-    outer->Add(keyRow, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, 12);
+    sizer->Add(keyRow, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, kMargin);
     keyFields_.push_back(field);
 
-    auto* link = new wxHyperlinkCtrl(this, wxID_ANY, linkLabel, linkUrl);
-    outer->Add(link, 0, wxLEFT | wxRIGHT | wxTOP, 12);
+    if (linkLabel.IsEmpty()) return;
+    auto* link = new wxHyperlinkCtrl(page, wxID_ANY, linkLabel, linkUrl);
+    sizer->Add(link, 0, wxLEFT | wxRIGHT | wxTOP, kMargin);
 }
 
 SettingsDialog::~SettingsDialog() {
     // A lookup still running must not call back into a dead dialog. Any
     // callback it already queued is dropped along with this window's events.
-    std::lock_guard<std::mutex> lk(claudeProbe_->mu);
-    claudeProbe_->target = nullptr;
+    std::lock_guard<std::mutex> lk(probe_->mu);
+    probe_->target = nullptr;
 }
 
 void SettingsDialog::StartClaudeProbe() {
-    claudeProbe_ = std::make_shared<ClaudeProbeState>();
-    claudeProbe_->target = this;
     // `claude --version` usually takes milliseconds but can take seconds
     // (macOS checks a freshly updated binary on its first run), so it never
     // runs on the GUI thread. Detached: the dialog may close before it ends.
-    std::thread([probe = claudeProbe_]() {
+    std::thread([probe = probe_]() {
         const std::string exe = FindClaudeExecutable();
         const std::string version = ClaudeVersion(exe);
         std::lock_guard<std::mutex> lk(probe->mu);
@@ -252,7 +320,7 @@ void SettingsDialog::OnClaudeProbed(const std::string& exe,
     if (exe.empty()) {
         claudeStatus_->Hide();
         claudeInstallLink_->Show();
-        Layout();
+        claudeStatus_->GetParent()->Layout();
         return;
     }
     wxString where = wxString::FromUTF8(exe);
@@ -265,7 +333,44 @@ void SettingsDialog::OnClaudeProbed(const std::string& exe,
     claudeStatus_->SetLabel(v.empty()
         ? "Found Claude Code at " + where
         : "Found Claude Code " + wxString::FromUTF8(v) + " at " + where);
-    Layout();
+    claudeStatus_->GetParent()->Layout();
+}
+
+void SettingsDialog::CheckLocalServer() {
+    const int check = ++localCheck_;  // an earlier one still running is ignored
+    const std::string server = NormalizeLocalServer(localServer_->GetValue().utf8_string());
+    if (server.empty()) {
+        localStatus_->SetLabel("Enter the address of your server first.");
+        return;
+    }
+    wxString key;
+    for (const KeyField& f : keyFields_)
+        if (f.provider == Preferences::Provider::Local) key = f.ctrl->GetValue();
+    key.Trim().Trim(false);
+    localStatus_->SetLabel(wxString::FromUTF8("Looking for models\xE2\x80\xA6"));
+    std::thread([probe = probe_, server, key = key.utf8_string(), check] {
+        LocalModelsResult result = FetchLocalModels(server, key);
+        std::lock_guard<std::mutex> lk(probe->mu);
+        if (SettingsDialog* dlg = probe->target) {
+            dlg->CallAfter([dlg, check, result = std::move(result)] {
+                if (check == dlg->localCheck_) dlg->OnLocalServerChecked(result);
+            });
+        }
+    }).detach();
+}
+
+void SettingsDialog::OnLocalServerChecked(const LocalModelsResult& result) {
+    wxString text;
+    if (!result.error.empty()) {
+        text = wxString::FromUTF8(result.error);
+    } else {
+        const size_t n = result.models.size();
+        text = n == 1 ? wxString("Found 1 model: ") : wxString::Format("Found %zu models: ", n);
+        for (size_t i = 0; i < n; ++i)
+            text += (i ? ", " : "") + wxString::FromUTF8(LocalModelName(result.models[i].id));
+    }
+    localStatus_->SetLabel(text);
+    localStatus_->SetToolTip(text);
 }
 
 void SettingsDialog::ToggleShow(KeyField& field) {
@@ -276,7 +381,7 @@ void SettingsDialog::ToggleShow(KeyField& field) {
     if (!field.show->IsChecked()) style |= wxTE_PASSWORD;
 
     auto* sizer = field.ctrl->GetContainingSizer();
-    auto* newCtrl = new wxTextCtrl(this, wxID_ANY, cur,
+    auto* newCtrl = new wxTextCtrl(field.ctrl->GetParent(), wxID_ANY, cur,
                                    wxDefaultPosition, field.ctrl->GetSize(),
                                    style);
     // Keep the tab order: the field comes before its Show toggle.
@@ -284,7 +389,7 @@ void SettingsDialog::ToggleShow(KeyField& field) {
     sizer->Replace(field.ctrl, newCtrl);
     field.ctrl->Destroy();
     field.ctrl = newCtrl;
-    Layout();
+    newCtrl->GetParent()->Layout();
 }
 
 void SettingsDialog::OnSave(wxCommandEvent& evt) {
@@ -358,8 +463,10 @@ void SettingsDialog::OnSave(wxCommandEvent& evt) {
         Preferences::SetApiKeyPlaintext(c.provider, wxString());
     }
 
-    // Persist the Grit History tools toggle, Mistral's endpoint and the
-    // reasoning efforts.
+    // The other settings.
+    Preferences::SetLocalServer(NormalizeLocalServer(localServer_->GetValue().utf8_string()));
+    Preferences::SetLocalContextLimit(
+        kContextLimits[std::max(0, localLimitChoice_->GetSelection())].tokens);
     Preferences::SetEnableGritHistory(gritHistoryCb_->IsChecked());
     Preferences::SetMistralEuEndpoint(mistralEuCb_->IsChecked());
     Preferences::SetReasoningEffort(

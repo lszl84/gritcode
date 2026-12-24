@@ -10,9 +10,12 @@
 #include <vector>
 
 class wxHyperlinkCtrl;
-struct ClaudeProbeState;
+class wxNotebook;
+struct SettingsProbeState;
+struct LocalModelsResult;
 
-// Modal dialog for editing API keys. Reads the current DeepSeek and Mistral
+// Modal dialog for the settings, with a tab per model provider and one for the
+// agent's tools. Reads the current DeepSeek and Mistral
 // keys from wxSecretStore (falling back to the plaintext config file if the
 // system keyring is unavailable) on construction; on Save it writes back
 // through Preferences. Cancel discards. Each key field is masked by default
@@ -26,7 +29,10 @@ struct ClaudeProbeState;
 // Returns wxID_OK if the user saved (key may have changed) or wxID_CANCEL.
 class SettingsDialog : public wxDialog {
 public:
-    SettingsDialog(wxWindow* parent);
+    // The tabs, in order.
+    enum class Page { DeepSeek, Mistral, Claude, Local, Tools };
+
+    SettingsDialog(wxWindow* parent, Page page);
     ~SettingsDialog() override;
 
 private:
@@ -38,26 +44,39 @@ private:
         bool hadKey = false;  // a key was stored when the dialog opened
     };
     std::vector<KeyField> keyFields_;
+    wxNotebook*   book_          = nullptr;
+    wxTextCtrl*   localServer_   = nullptr;
+    wxStaticText* localStatus_   = nullptr;
+    wxChoice*     localLimitChoice_ = nullptr;
+    int           localCheck_    = 0;  // the latest CheckLocalServer
     wxCheckBox*   mistralEuCb_   = nullptr;
     wxCheckBox*   gritHistoryCb_ = nullptr;
     wxChoice*     effortChoice_  = nullptr;
     wxChoice*     claudeEffortChoice_ = nullptr;
     wxStaticText* claudeStatus_ = nullptr;
     wxHyperlinkCtrl* claudeInstallLink_ = nullptr;
-    // Shared with the background Claude Code lookup (see StartClaudeProbe).
-    std::shared_ptr<ClaudeProbeState> claudeProbe_;
+    // Shared with the background lookups (StartClaudeProbe, CheckLocalServer).
+    std::shared_ptr<SettingsProbeState> probe_;
     wxStaticText* hint_    = nullptr;
 
     bool keyringWasBroken_ = false;  // snapshot at dialog-open time
 
-    // Adds a provider's "API key:" label, masked field with its Show toggle
-    // and the link to where a key is made.
-    void AddKeyField(wxSizer* outer, Preferences::Provider provider,
-                     const wxString& linkLabel, const wxString& linkUrl);
+    // Adds a tab; its contents go in the sizer, with `page` as their parent.
+    wxSizer* AddPage(wxWindow*& page, const wxString& title);
+    // Adds a provider's key label, masked field with its Show toggle and, if
+    // given, the link to where a key is made.
+    void AddKeyField(wxWindow* page, wxSizer* sizer, Preferences::Provider provider,
+                     const wxString& label, const wxString& linkLabel = {},
+                     const wxString& linkUrl = {});
+    void AddLocalPage();
     void OnSave(wxCommandEvent&);
     void ToggleShow(KeyField& field);
     // Look up the claude executable and its version off the GUI thread, then
     // fill in claudeStatus_ (or show the install link) via OnClaudeProbed.
     void StartClaudeProbe();
     void OnClaudeProbed(const std::string& exe, const std::string& version);
+    // Ask the server typed in the Local tab for its models, off the GUI
+    // thread, and say in localStatus_ what it answered.
+    void CheckLocalServer();
+    void OnLocalServerChecked(const LocalModelsResult& result);
 };

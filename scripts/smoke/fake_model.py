@@ -84,11 +84,20 @@ class Handler(BaseHTTPRequestHandler):
     requests = []  # every request's messages, for tests that check what was sent
     bodies = []    # every request's whole body, in the same order
     paths = []     # and the path it was posted to
+    auths = []     # and its Authorization header, or None
     gets = []      # the path of every GET (a provider's model list)
+    models = {}    # model lists by GET path; any other path answers 404
 
     def do_GET(self):
-        # No model list here: the app keeps its built-in one.
         Handler.gets.append(self.path)
+        if self.path in Handler.models:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps({"object": "list",
+                                         "data": Handler.models[self.path]}).encode())
+            return
+        # No model list here: the app keeps its built-in one.
         self.send_response(404)
         self.send_header("Content-Type", "application/json")
         self.end_headers()
@@ -100,6 +109,7 @@ class Handler(BaseHTTPRequestHandler):
         Handler.requests.append(messages)
         Handler.bodies.append(request)
         Handler.paths.append(self.path)
+        Handler.auths.append(self.headers.get("Authorization"))
         user = next((text_of(m) for m in reversed(messages) if m["role"] == "user"), "")
         directive = DIRECTIVE.search(user)
         markers = user[:directive.start()] if directive else user

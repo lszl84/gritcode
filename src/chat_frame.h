@@ -18,6 +18,7 @@
 #include "md_parser.h"
 #include "mcp_server.h"
 #include "memory.h"
+#include "local_models.h"
 #include "mistral.h"
 #include "project_brief.h"
 #include "session_store.h"
@@ -42,6 +43,9 @@ class DebugWindow;
 struct RemoteModels {
     std::vector<std::string> deepseek;
     std::vector<MistralModel> mistral;
+    // The local server's models. No fallback list; keeps models the server
+    // no longer lists (see LocalModel::listed), so indices stay valid.
+    std::vector<LocalModel> local;
 };
 
 class ChatFrame : public wxFrame {
@@ -322,14 +326,16 @@ private:
     MemoryDB memory_;
 
     // Selected model index (not the dropdown row; see RouteForIndex). 0 is
-    // Kilo Free, indices >= 1 map into remoteModels_.deepseek, and the Claude
-    // and Mistral entries have their own index ranges. Each remoteModels_
+    // Kilo Free, indices >= 1 map into remoteModels_.deepseek, and the Claude,
+    // Mistral and local entries have their own index ranges. Each remoteModels_
     // list is that provider's live GET /models result when available,
     // otherwise empty — and an empty list means the dropdown uses the
     // provider's hardcoded fallback instead. A live list and its fallback
     // are never shown together.
     int currentModelIndex_ = 0;
     RemoteModels remoteModels_;
+    // The model index of each dropdown row, as RebuildModelChoice filled it.
+    std::vector<int> modelRows_;
 
     // Play-button runs, one per folder, each on its own worker, so a
     // long-running dev server blocks neither tool dispatch nor another
@@ -353,6 +359,13 @@ private:
     // the GUI thread via CallAfter.
     std::thread remoteModelsWorker_;
     WebCancelToken remoteModelsCancel_;
+
+    // The same for the local server's list, on its own so that a server that
+    // doesn't answer holds up nothing else.
+    std::thread localModelsWorker_;
+    WebCancelToken localModelsCancel_;
+    bool localModelsFetching_ = false;  // GUI thread only
+    std::chrono::steady_clock::time_point localModelsFetched_{};
 
     // Graceful close — see OnClose.
     void RestoreSession();       // renders the active thread into the canvas + clears loading
@@ -413,6 +426,11 @@ private:
     // worker thread and put them in the dropdown. Skips a provider without
     // an API key.
     void FetchRemoteModelsAsync();
+    // Fetch the local server's model list and put it in the dropdown. With
+    // no server set up, takes its models out.
+    void FetchLocalModelsAsync();
+    // Selects a model and saves the choice.
+    void PickModel(int modelIndex);
     void OnSettings(wxCommandEvent&);
     void OnCanvasLink(wxCommandEvent& e);
     void OnPlay(wxCommandEvent&);

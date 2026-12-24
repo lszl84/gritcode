@@ -259,6 +259,12 @@ json MCPServer::HandleRequest(const json& request) {
             return err(-32602, "missing/invalid 'eu' param");
         return okResult(cb_.setMistralEu(params["eu"].get<bool>()));
     }
+    if (method == "setLocalServer") {
+        if (!cb_.setLocalServer) return err(-32603, "not ready");
+        if (!params.contains("address") || !params["address"].is_string())
+            return err(-32602, "missing/invalid 'address' param");
+        return okResult(cb_.setLocalServer(params["address"].get<std::string>()));
+    }
     if (method == "hitTest") {
         if (!cb_.hitTest) return err(-32603, "not ready");
         if (!params.contains("x") || !params.contains("y"))

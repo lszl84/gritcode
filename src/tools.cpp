@@ -786,14 +786,24 @@ std::string ToolAskVision(const nlohmann::json& args, const std::string& cwd,
     auto keyOf = [](Preferences::Provider p) {
         return Preferences::GetApiKey(p).ToStdString(wxConvUTF8);
     };
+    const bool local = vision.provider == VisionProvider::Local;
+    if (local && vision.localTextOnly)
+        return "Error: the local model " + vision.localModel + " can't see "
+               "images. Images in a local model's thread are only sent to the "
+               "local server; ask the user to pick a local model with vision.";
     bool mistral = vision.provider == VisionProvider::Mistral;
     std::string key;
-    if (!mistral) {
+    if (local) {
+        key = keyOf(Preferences::Provider::Local);  // may be empty
+        if (key.empty())
+            key = Preferences::GetApiKeyPlaintext(Preferences::Provider::Local)
+                      .ToStdString(wxConvUTF8);
+    } else if (!mistral) {
         key = keyOf(Preferences::Provider::DeepSeek);
         mistral = key.empty() && vision.provider == VisionProvider::Any;
     }
     if (mistral) key = keyOf(Preferences::Provider::Mistral);
-    if (key.empty()) {
+    if (key.empty() && !local) {
         switch (vision.provider) {
         case VisionProvider::DeepSeek:
             return "Error: no DeepSeek API key configured (Settings). Images "
@@ -801,6 +811,7 @@ std::string ToolAskVision(const nlohmann::json& args, const std::string& cwd,
         case VisionProvider::Mistral:
             return "Error: no Mistral API key configured (Settings). Images "
                    "in a Mistral thread are only sent to Mistral.";
+        case VisionProvider::Local:
         case VisionProvider::Any:
             break;
         }
@@ -808,9 +819,11 @@ std::string ToolAskVision(const nlohmann::json& args, const std::string& cwd,
                "Vision requires one of them and is not available on the free "
                "tier.";
     }
-    const std::string url = mistral ? MistralChatUrl(vision.mistralEu)
-                                    : DeepseekChatUrl();
-    const std::string model = mistral ? kMistralVisionModel
+    const std::string url = local ? vision.localServer + "/chat/completions"
+                            : mistral ? MistralChatUrl(vision.mistralEu)
+                                      : DeepseekChatUrl();
+    const std::string model = local ? vision.localModel
+                              : mistral ? kMistralVisionModel
                                       : "deepseek-v4-flash-vision-exp";
 
     std::string dataUrl = "data:" + mime + ";base64," + Base64Encode(bytes);
@@ -832,7 +845,7 @@ std::string ToolAskVision(const nlohmann::json& args, const std::string& cwd,
     spec.method = "POST";
     spec.body = req.dump();
     spec.bodyContentType = "application/json";
-    spec.headers.push_back({"Authorization", "Bearer " + key});
+    if (!key.empty()) spec.headers.push_back({"Authorization", "Bearer " + key});
     spec.connectTimeoutSeconds = 30;
 
     WebResponse r = RequestSync(std::move(spec));

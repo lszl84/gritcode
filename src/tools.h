@@ -33,6 +33,7 @@ enum class VisionProvider {
     Any,  // whichever has a key saved, DeepSeek first
     DeepSeek,
     Mistral,
+    Local,  // the calling model itself, on the user's own server
 };
 
 // Where ask_vision may send an image. Filled in on the GUI thread, from the
@@ -46,6 +47,11 @@ struct VisionRoute {
     // tier).
     VisionProvider provider = VisionProvider::Any;
     bool mistralEu = false;  // Mistral's EU endpoint rather than the global one
+    // For Local: the server's base URL, the model there, and whether the
+    // server says it takes no images.
+    std::string localServer;
+    std::string localModel;
+    bool localTextOnly = false;
 };
 
 // Dispatches a tool by name with parsed JSON arguments. Returns the textual

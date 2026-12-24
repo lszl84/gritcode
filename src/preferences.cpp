@@ -26,6 +26,10 @@ const char* kLeftThreadsKey   = "/UI/LeftPaneThreads";
 const char* kReasoningEffortKey = "/DeepSeek/ReasoningEffort";
 const char* kClaudeEffortKey  = "/Claude/Effort";
 const char* kMistralEuKey     = "/Mistral/EuEndpoint";
+const char* kLocalServerKey   = "/Local/Server";
+const char* kLocalLimitKey    = "/Local/ContextLimit";
+const char* kLocalModelKey    = "/Local/Model";
+const char* kLocalWindowKey   = "/Local/ModelContextWindow";
 
 // The first Mistral model's index (kMistralIndexBase in chat_frame.cpp).
 constexpr int kFirstMistralModel = 200;
@@ -35,6 +39,7 @@ const char* PlaintextKeyFor(Preferences::Provider p) {
     switch (p) {
     case Preferences::Provider::DeepSeek: return "/ApiKey/DeepSeek";
     case Preferences::Provider::Mistral:  return "/ApiKey/Mistral";
+    case Preferences::Provider::Local:    return "/ApiKey/Local";
     }
     return "/ApiKey/Unknown";
 }
@@ -43,6 +48,7 @@ wxString ServiceFor(Preferences::Provider p) {
     switch (p) {
     case Preferences::Provider::DeepSeek: return kServicePrefix + "deepseek";
     case Preferences::Provider::Mistral:  return kServicePrefix + "mistral";
+    case Preferences::Provider::Local:    return kServicePrefix + "local";
     }
     return kServicePrefix + "unknown";
 }
@@ -55,6 +61,7 @@ const char* EnvKeyFor(Preferences::Provider p) {
     switch (p) {
     case Preferences::Provider::DeepSeek: name = "GRIT_DEEPSEEK_API_KEY"; break;
     case Preferences::Provider::Mistral:  name = "GRIT_MISTRAL_API_KEY"; break;
+    case Preferences::Provider::Local:    name = "GRIT_LOCAL_API_KEY"; break;
     }
     const char* key = name ? std::getenv(name) : nullptr;
     return key && *key ? key : nullptr;
@@ -111,6 +118,42 @@ bool Preferences::GetMistralEuEndpoint() {
 void Preferences::SetMistralEuEndpoint(bool eu) {
     auto* cfg = wxConfigBase::Get();
     cfg->Write(kMistralEuKey, eu);
+    cfg->Flush();
+}
+
+std::string Preferences::GetLocalServer() {
+    return wxConfigBase::Get()->Read(kLocalServerKey, wxString()).utf8_string();
+}
+
+void Preferences::SetLocalServer(const std::string& baseUrl) {
+    auto* cfg = wxConfigBase::Get();
+    cfg->Write(kLocalServerKey, wxString::FromUTF8(baseUrl));
+    cfg->Flush();
+}
+
+int Preferences::GetLocalContextLimit() {
+    const long v = wxConfigBase::Get()->ReadLong(kLocalLimitKey, 0L);
+    return v > 0 ? (int)v : 0;
+}
+
+void Preferences::SetLocalContextLimit(int tokens) {
+    auto* cfg = wxConfigBase::Get();
+    cfg->Write(kLocalLimitKey, (long)tokens);
+    cfg->Flush();
+}
+
+std::string Preferences::GetLocalModelId() {
+    return wxConfigBase::Get()->Read(kLocalModelKey, wxString()).utf8_string();
+}
+
+int Preferences::GetLocalModelWindow() {
+    return (int)wxConfigBase::Get()->ReadLong(kLocalWindowKey, 0L);
+}
+
+void Preferences::SetLocalModel(const std::string& id, int contextWindow) {
+    auto* cfg = wxConfigBase::Get();
+    cfg->Write(kLocalModelKey, wxString::FromUTF8(id));
+    cfg->Write(kLocalWindowKey, (long)contextWindow);
     cfg->Flush();
 }
 

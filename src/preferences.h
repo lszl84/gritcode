@@ -1,5 +1,6 @@
 #pragma once
 #include <wx/string.h>
+#include <string>
 
 // Facade over wxConfig (plaintext app prefs) and wxSecretStore (OS-backed
 // secrets). Non-secret state — last selected model, future UI toggles — goes
@@ -65,11 +66,30 @@ public:
     static wxString GetClaudeEffort();
     static void     SetClaudeEffort(const wxString& effort);
 
+    // The local model server's base URL as NormalizeLocalServer makes it
+    // ("http://localhost:8080/v1"), or empty when none is set up. Read for
+    // each request.
+    static std::string GetLocalServer();
+    static void        SetLocalServer(const std::string& baseUrl);
+
+    // The most context (tokens) to use with a local model, whatever its
+    // server reports. 0, the default, goes by the server.
+    static int  GetLocalContextLimit();
+    static void SetLocalContextLimit(int tokens);
+
+    // The local model picked last, and the context window its server gave
+    // for it. A saved model index only says that it was a local one: the
+    // server's list changes, so the id is what names it.
+    static std::string GetLocalModelId();
+    static int         GetLocalModelWindow();
+    static void        SetLocalModel(const std::string& id, int contextWindow);
+
     // ---- API keys (wxSecretStore) ----
 
     enum class Provider {
         DeepSeek,
         Mistral,
+        Local,  // optional: most local servers take no key
     };
 
     // Returns empty wxString if no key is stored or the secret store is

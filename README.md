@@ -4,7 +4,7 @@
 
 **[gritcode.ai](https://gritcode.ai)** · [Download](https://github.com/lszl84/gritcode/releases/latest) · [Features](https://gritcode.ai/features/) · [Compare](https://gritcode.ai/compare/) · [♥ Sponsor](https://gritcode.ai/sponsor/)
 
-Runs [DeepSeek](https://platform.deepseek.com/) V4 Pro and V4.1 Flash or [Mistral](https://mistral.ai/) 5 Flash, 5 Nano and Large with your API key, or free models through the [Kilo Gateway](https://kilo.ai/docs/gateway) with no key and no sign-up. It can also run Claude through your own [Claude Code](#claude) install.
+Runs [DeepSeek](https://platform.deepseek.com/) V4 Pro and V4.1 Flash or [Mistral](https://mistral.ai/) 5 Flash, 5 Nano and Large with your API key, or free models through the [Kilo Gateway](https://kilo.ai/docs/gateway) with no key and no sign-up. It can also run [models on your own machine](#local-models), and Claude through your own [Claude Code](#claude) install.
 
 ![Gritcode: importing a .gritsession and replaying its prompts in a new project (2× speed)](assets/screencast-clip.gif)
 
@@ -69,6 +69,14 @@ On other Linux distributions, install the equivalent development packages for wx
 Click the ⚙ gear button in the bottom toolbar to open Settings, then paste your DeepSeek API key ([get one here](https://platform.deepseek.com/)) or your Mistral API key ([get one here](https://console.mistral.ai/api-keys)). Keys are stored in the OS keyring: the macOS Keychain or the Linux Secret Service. Kilo Free needs no key.
 
 To keep Mistral inference in Europe, tick **Use Mistral's EU endpoint** in Settings. Requests then go to `api.eu.mistral.ai`, which Mistral runs in data centres in EU and EFTA countries, bills 10% higher and serves only the models hosted there. Without it they go to Mistral's global endpoint, which commits to no location.
+
+## Local models
+
+Gritcode works with any server that has an OpenAI-compatible API, such as oMLX, LM Studio, llama.cpp, Ollama or vLLM. In Settings, open the **Local** tab, enter the server's address (for example `localhost:8080`) and press **Check** to see its models. They then appear in the Model dropdown as **Local: …**. Pick a model that supports tool calls.
+
+A thread on a local model sends its messages, images, subagents and project brief only to that server. If the server is down, the turn fails with a message instead of moving to a hosted model. The agent's web search and URL fetch tools still use the internet.
+
+**Context limit** sets how much of a conversation the model gets before Gritcode summarizes the older part. Automatic uses the size the server reports, or 32K when it reports none. Lower it if long threads get slow or run out of memory.
 
 ## Claude
 
