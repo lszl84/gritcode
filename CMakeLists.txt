@@ -16,6 +16,9 @@ set(GRITCODE_VERSION "${PROJECT_VERSION}")
 include(FetchContent)
 
 set(CMAKE_CXX_STANDARD 20)
+# No C++ modules here; scanning for them needs clang-scan-deps, which Ubuntu's
+# clang package doesn't bring.
+set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 

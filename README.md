@@ -48,7 +48,7 @@ Get them from the [latest release](https://github.com/lszl84/gritcode/releases/l
 git clone https://github.com/lszl84/gritcode.git && cd gritcode
 
 # Linux (Debian/Ubuntu)
-sudo apt install build-essential cmake ninja-build pkg-config \
+sudo apt install build-essential clang cmake ninja-build pkg-config \
     libwxgtk3.2-dev libgtk-3-dev libcurl4-openssl-dev \
     libsqlite3-dev libsecret-1-dev
 cmake --preset release
