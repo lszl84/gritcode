@@ -70,7 +70,8 @@ public:
     // If exclude_session_id is non-empty, rows with that session_id are
     // excluded from results — used to keep the agent from re-surfacing
     // turns from the very session it's currently in. A non-empty `cwd`
-    // keeps only that folder's turns (all of its threads).
+    // keeps only that folder's turns (all of its threads), whichever path to
+    // the folder they were saved with.
     std::vector<Hit> Search(const std::string& query,
                             int limit,
                             const std::string& exclude_session_id,

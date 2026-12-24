@@ -13,7 +13,8 @@ files, in two folders. Then checks, all against that temp dir:
   and parent, and keeps the old turn;
 - the old version's own SQL still works on the result;
 - in the app (hidden, fake model), scope "folder" keeps to the folder,
-  the calling thread is left out and hits carry titles.
+  the calling thread is left out and hits carry titles;
+- scope "folder" finds a folder's threads whichever path it was opened by.
 The CLI modes run with HOME and XDG_DATA_HOME in the temp dir and no display;
 the app runs only through ~/.local/share/grit-dev/run-hidden.sh.
 """
@@ -35,7 +36,7 @@ from grit import Grit  # noqa: E402
 
 LAUNCHER = os.path.expanduser("~/.local/share/grit-dev/run-hidden.sh")
 BIN = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else "build/gritcode")
-DATA = tempfile.mkdtemp(prefix="grit-history-")
+DATA = os.path.realpath(tempfile.mkdtemp(prefix="grit-history-"))
 PORT = int(os.environ.get("GRIT_MCP_PORT") or random.randint(18700, 18799))
 ROOT = os.path.join(DATA, "gritcode")
 DB = os.path.join(ROOT, "memory.db")
@@ -91,12 +92,12 @@ CLI_ENV = {k: v for k, v in os.environ.items() if k not in ("DISPLAY", "WAYLAND_
 CLI_ENV.update(HOME=os.path.join(DATA, "home"), XDG_DATA_HOME=DATA)
 
 
-def stdio_search(args):
-    """One grit_history_search call through `gritcode --mcp-stdio`, run in P."""
+def stdio_search(args, cwd=P):
+    """One grit_history_search call through `gritcode --mcp-stdio`, run in cwd."""
     reqs = [{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
             {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
              "params": {"name": "grit_history_search", "arguments": args}}]
-    out = subprocess.run([BIN, "--mcp-stdio"], cwd=P, env=CLI_ENV, timeout=30,
+    out = subprocess.run([BIN, "--mcp-stdio"], cwd=cwd, env=CLI_ENV, timeout=30,
                          input="".join(json.dumps(r) + "\n" for r in reqs),
                          capture_output=True, text=True).stdout
     return json.loads(out.splitlines()[-1])["result"]["content"][0]["text"]
@@ -171,6 +172,16 @@ try:
     db.close()
 finally:
     os.kill(pid, 15)
+
+print("-- a folder opened through a symlink")
+LINK, E = os.path.join(DATA, "link"), "00000000000000e1"
+os.symlink(P, LINK)
+session(E, LINK, "Through the link", "zebracorn by another path")
+subprocess.run([BIN, "--reindex"], env=CLI_ENV, timeout=60, capture_output=True)
+for where in (P, LINK):
+    r = stdio_search({"query": "zebracorn", "scope": "folder", "limit": 20}, where)
+    check(A in r and E in r and D not in r,
+          f"from {os.path.basename(where)}: its threads under both paths, no others")
 
 print("all ok" if not failures else f"{failures} FAILED")
 sys.exit(1 if failures else 0)
