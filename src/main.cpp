@@ -147,8 +147,15 @@ public:
         StartupLog("OnInit: ImportShellEnv done");
 #endif
 
+        std::string newThreadCwd;
+        for (int i = 1; i < argc; i++) {
+            wxString dir;
+            if (wxString(argv[i]).StartsWith("--new-thread=", &dir))
+                newThreadCwd = dir.utf8_string();
+        }
+
         ChatFrame* frame;
-        { PERF_SCOPE("new ChatFrame"); frame = new ChatFrame(); }
+        { PERF_SCOPE("new ChatFrame"); frame = new ChatFrame(newThreadCwd); }
 #ifdef _WIN32
         StartupLog("OnInit: ChatFrame constructed");
 #endif
@@ -204,6 +211,8 @@ static int RunApp(int argc, char* argv[]) {
             std::printf(
                 "Usage: gritcode [OPTIONS]\n\n"
                 "Options:\n"
+                "  --new-thread=DIR\n"
+                "                 Start on a new thread in DIR instead of the last one\n"
                 "  --reindex      Rebuild the memory index from session history on disk\n"
                 "  --mcp-stdio    Run as a stdio MCP server exposing grit_history_search/fetch\n"
                 "  --mcp-stdio --run-project DIR\n"

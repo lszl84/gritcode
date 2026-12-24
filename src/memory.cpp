@@ -4,6 +4,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <map>
+#include <string>
 
 namespace fs = std::filesystem;
 
@@ -331,6 +333,27 @@ std::string MemoryDB::FormatFetchHits(const std::vector<Hit>& hits) {
     return out;
 }
 
+// SQL function same_folder(cwd): whether a turn's folder is the one searched
+// in, also when one of the two paths goes through a symlink. A thread keeps
+// the path the user opened, while a process started there (--mcp-stdio) sees
+// the resolved one.
+struct FolderMatch {
+    std::string folder;
+    std::map<std::string, bool> seen;  // one file system lookup per path
+};
+
+static void SameFolder(sqlite3_context* ctx, int, sqlite3_value** args) {
+    auto* match = static_cast<FolderMatch*>(sqlite3_user_data(ctx));
+    const auto* text = reinterpret_cast<const char*>(sqlite3_value_text(args[0]));
+    const std::string cwd = text ? text : "";
+    const auto [it, added] = match->seen.try_emplace(cwd, cwd == match->folder);
+    if (added && !it->second && !cwd.empty()) {
+        std::error_code ec;  // set when either no longer exists
+        it->second = fs::equivalent(cwd, match->folder, ec) && !ec;
+    }
+    sqlite3_result_int(ctx, it->second);
+}
+
 std::vector<MemoryDB::Hit> MemoryDB::Search(const std::string& query,
                                             int limit,
                                             const std::string& exclude_session_id,
@@ -353,8 +376,13 @@ std::vector<MemoryDB::Hit> MemoryDB::Search(const std::string& query,
         "FROM turns LEFT JOIN threads ON threads.session_id = turns.session_id "
         "WHERE turns MATCH ? ";
     if (!exclude_session_id.empty()) sql += "AND turns.session_id != ? ";
-    if (!cwd.empty()) sql += "AND turns.cwd = ? ";
+    if (!cwd.empty()) sql += "AND same_folder(turns.cwd) ";
     sql += "ORDER BY bm25(turns) LIMIT ?";
+    FolderMatch folder{cwd, {}};
+    if (!cwd.empty()
+        && sqlite3_create_function(db_, "same_folder", 1, SQLITE_UTF8, &folder, SameFolder,
+                                   nullptr, nullptr) != SQLITE_OK)
+        return out;
 
     sqlite3_stmt* stmt = nullptr;
     int rc = sqlite3_prepare_v2(db_, sql.c_str(), -1, &stmt, nullptr);
@@ -363,8 +391,6 @@ std::vector<MemoryDB::Hit> MemoryDB::Search(const std::string& query,
     sqlite3_bind_text(stmt, idx++, query.c_str(), -1, SQLITE_TRANSIENT);
     if (!exclude_session_id.empty())
         sqlite3_bind_text(stmt, idx++, exclude_session_id.c_str(), -1, SQLITE_TRANSIENT);
-    if (!cwd.empty())
-        sqlite3_bind_text(stmt, idx++, cwd.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_int(stmt, idx, limit > 0 ? limit : 5);
 
     while (sqlite3_step(stmt) == SQLITE_ROW) {

@@ -110,6 +110,12 @@ class Grit:
     def set_mistral_eu(self, eu):
         return self._call("setMistralEu", {"eu": bool(eu)})
 
+    def set_local_server(self, address):
+        return self._call("setLocalServer", {"address": address})
+
+    def set_input(self, text="", images=()):
+        return self._call("setInput", {"text": text, "images": list(images)})
+
     def wait_idle(self, timeout=300, poll=1.0):
         deadline = time.time() + timeout
         while time.time() < deadline:
@@ -170,7 +176,7 @@ def main():
 
     elif cmd == "model":
         if len(sys.argv) < 3:
-            print("usage: model <row>  (0=Kilo Free, then DeepSeek, Mistral, Claude; see prefs)")
+            print("usage: model <row>  (0=Kilo Free, then DeepSeek, Mistral, Claude, local; see prefs)")
             sys.exit(1)
         print(json.dumps(g.set_model(int(sys.argv[2])), indent=2))
     elif cmd == "prefs":

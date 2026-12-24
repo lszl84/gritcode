@@ -2,6 +2,7 @@
 #include <nlohmann/json.hpp>
 #include <atomic>
 #include <string>
+#include "model_images.h"
 
 class MemoryDB;
 
@@ -10,8 +11,10 @@ class MemoryDB;
 // When includeGritHistory is false, grit_history_search/fetch are omitted so
 // the model cannot see or call them. Top-level threads also get `task`, which
 // the chat frame runs as a child thread (a subagent); subagents get no `task`
-// and none of the tools that change files (see IsWriteTool).
-nlohmann::json GetToolDefinitions(bool includeGritHistory, bool subagent = false);
+// and none of the tools that change files (see IsWriteTool). `images` decides
+// between ask_vision, view_image and neither.
+nlohmann::json GetToolDefinitions(bool includeGritHistory, bool subagent = false,
+                                  ImageInput images = ImageInput::AskVision);
 
 // Tools that change files or project config. Subagents run concurrently with
 // their parent and each other in one folder, so they are read-only: these
@@ -33,6 +36,7 @@ enum class VisionProvider {
     Any,  // whichever has a key saved, DeepSeek first
     DeepSeek,
     Mistral,
+    Local,  // the calling model itself, on the user's own server
 };
 
 // Where ask_vision may send an image. Filled in on the GUI thread, from the
@@ -46,6 +50,11 @@ struct VisionRoute {
     // tier).
     VisionProvider provider = VisionProvider::Any;
     bool mistralEu = false;  // Mistral's EU endpoint rather than the global one
+    // For Local: the server's base URL, the model there, and whether the
+    // server says it takes no images.
+    std::string localServer;
+    std::string localModel;
+    bool localTextOnly = false;
 };
 
 // Dispatches a tool by name with parsed JSON arguments. Returns the textual
@@ -63,7 +72,8 @@ struct VisionRoute {
 // against it and bash runs there (the process cwd is never used); it is also
 // the folder of grit_history_search's scope "folder". `threadId` (the
 // calling thread, or empty) is left out of grit_history_search results.
-// `vision` is where ask_vision sends its image.
+// `vision` is where ask_vision sends its image. view_image adds the image to
+// `images`, for the result's message; null where the model can't be shown one.
 std::string DispatchTool(const std::string& name,
                          const nlohmann::json& args,
                          ToolCancelToken* token,
@@ -71,7 +81,8 @@ std::string DispatchTool(const std::string& name,
                          const std::string& currentCwd,
                          bool enableGritHistory,
                          const std::string& threadId = {},
-                         const VisionRoute& vision = {});
+                         const VisionRoute& vision = {},
+                         nlohmann::json* images = nullptr);
 
 // Run a shell command without the 30s timeout. Used by the Play button for
 // long-running builds. Same cancellation semantics as ToolBash (SIGTERM on

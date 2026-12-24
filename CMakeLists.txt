@@ -8,7 +8,7 @@ if(NOT CMAKE_OSX_DEPLOYMENT_TARGET)
     set(CMAKE_OSX_DEPLOYMENT_TARGET "14.0" CACHE STRING "Minimum macOS version" FORCE)
 endif()
 
-project(gritcode VERSION 0.7.1 LANGUAGES C CXX)
+project(gritcode VERSION 0.8.0 LANGUAGES C CXX)
 
 # Human-facing version string (used for packaging, bundle metadata, etc.)
 set(GRITCODE_VERSION "${PROJECT_VERSION}")
@@ -16,6 +16,9 @@ set(GRITCODE_VERSION "${PROJECT_VERSION}")
 include(FetchContent)
 
 set(CMAKE_CXX_STANDARD 20)
+# No C++ modules here; scanning for them needs clang-scan-deps, which Ubuntu's
+# clang package doesn't bring.
+set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
@@ -244,8 +247,10 @@ set(SRCS
     src/mcp_stdio.cpp
     src/memory.cpp
     src/mistral.cpp
+    src/local_models.cpp
     src/session_store.cpp
     src/image_store.cpp
+    src/model_images.cpp
     src/syntax.cpp
     src/omarchy_theme.cpp
     src/hyprland.cpp
@@ -259,11 +264,12 @@ set(SRCS
     src/thread_list.cpp
 )
 
-# macOS-only native styling (Objective-C++); see src/mac_style.h.
+# macOS-only Objective-C++: native styling; see src/mac_style.h, and
+# opening another instance, see src/mac_instance.h.
 if(APPLE)
     enable_language(OBJCXX)
-    list(APPEND SRCS src/mac_style.mm)
-    set_source_files_properties(src/mac_style.mm
+    list(APPEND SRCS src/mac_style.mm src/mac_instance.mm)
+    set_source_files_properties(src/mac_style.mm src/mac_instance.mm
         PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
 endif()
 

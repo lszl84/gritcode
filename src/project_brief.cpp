@@ -41,7 +41,7 @@ WebRequestSpec BriefRequest(const BriefModel& model, const std::string& material
     nlohmann::json req;
     req["model"] = model.model;
     req["stream"] = true;
-    req["max_tokens"] = 2000;
+    req["max_tokens"] = model.local ? 8000 : 2000;  // room for the thinking
     if (model.deepseek) req["thinking"] = {{"type", "disabled"}};
     req["messages"] = nlohmann::json::array({
         {{"role", "system"}, {"content", kBriefPrompt}},
@@ -54,7 +54,7 @@ WebRequestSpec BriefRequest(const BriefModel& model, const std::string& material
     spec.headers.push_back({"Accept", "text/event-stream"});
     if (!model.apiKey.empty())
         spec.headers.push_back({"Authorization", "Bearer " + model.apiKey});
-    spec.idleTimeoutSeconds = 60;
+    spec.idleTimeoutSeconds = model.local ? 600 : 60;
     return spec;
 }
 

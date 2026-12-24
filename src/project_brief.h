@@ -19,6 +19,7 @@ struct BriefModel {
     std::string model;
     std::string apiKey;     // empty: no Authorization header
     bool deepseek = false;  // DeepSeek: thinking off, this is a writing task
+    bool local = false;     // a local server: slow to start, may think first
     std::string claudeExe;  // FindClaudeExecutable()
     wxString label;         // named in the notices
 };

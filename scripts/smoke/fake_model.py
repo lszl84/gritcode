@@ -12,6 +12,7 @@ request doesn't ask for a stream, picked by the last message:
 - tool results get the text "Results: <result> | <result> ...";
 - a project brief request (its system prompt starts "You write the project
   brief") gets "Fake brief. " followed by the material it was sent;
+- a compaction request ("You are helping to compact ...") gets "Fake summary.";
 - anything else gets the text "ok".
 
 Markers in the last user message, before any of those "Call ..." lines (so a
@@ -44,11 +45,20 @@ def text_of(message):
     return content
 
 
+def images_of(message):
+    """The image data URLs in a message's content."""
+    content = message.get("content")
+    return [part["image_url"]["url"] for part in content
+            if part["type"] == "image_url"] if isinstance(content, list) else []
+
+
 def reply_for(messages):
     """The delta of the reply: {"content": ...} or {"tool_calls": [...]}."""
     last = messages[-1]
     if text_of(messages[0]).startswith("You write the project brief"):
         return {"content": "Fake brief. " + text_of(last)}
+    if text_of(messages[0]).startswith("You are helping to compact"):
+        return {"content": "Fake summary."}
     if last["role"] == "tool":
         results = []
         for m in reversed(messages):
@@ -84,11 +94,21 @@ class Handler(BaseHTTPRequestHandler):
     requests = []  # every request's messages, for tests that check what was sent
     bodies = []    # every request's whole body, in the same order
     paths = []     # and the path it was posted to
+    auths = []     # and its Authorization header, or None
     gets = []      # the path of every GET (a provider's model list)
+    refuse_images = ()  # roles whose messages may hold no images (HTTP 400)
+    models = {}    # model lists by GET path; any other path answers 404
 
     def do_GET(self):
-        # No model list here: the app keeps its built-in one.
         Handler.gets.append(self.path)
+        if self.path in Handler.models:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps({"object": "list",
+                                         "data": Handler.models[self.path]}).encode())
+            return
+        # No model list here: the app keeps its built-in one.
         self.send_response(404)
         self.send_header("Content-Type", "application/json")
         self.end_headers()
@@ -100,6 +120,7 @@ class Handler(BaseHTTPRequestHandler):
         Handler.requests.append(messages)
         Handler.bodies.append(request)
         Handler.paths.append(self.path)
+        Handler.auths.append(self.headers.get("Authorization"))
         user = next((text_of(m) for m in reversed(messages) if m["role"] == "user"), "")
         directive = DIRECTIVE.search(user)
         markers = user[:directive.start()] if directive else user
@@ -110,6 +131,13 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
                 self.wfile.write(b'{"error": {"message": "fake model: scripted failure"}}')
+                return
+            if request.get("stream") and any(m["role"] in Handler.refuse_images
+                                             and images_of(m) for m in messages):
+                self.send_response(400)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"error": {"message": "fake model: no images here"}}')
                 return
             if not request.get("stream"):  # ask_vision: one JSON completion
                 message = dict(reply_for(messages), role="assistant")

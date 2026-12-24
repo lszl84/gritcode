@@ -192,7 +192,8 @@ json MCPServer::HandleRequest(const json& request) {
     }
     if (method == "setInput") {
         if (!cb_.setInput) return err(-32603, "not ready");
-        return okResult(cb_.setInput(params.value("text", "")));
+        return okResult(cb_.setInput(params.value("text", ""),
+                                     params.value("images", std::vector<std::string>())));
     }
     if (method == "togglePanel") {
         if (!cb_.togglePanel) return err(-32603, "not ready");
@@ -258,6 +259,12 @@ json MCPServer::HandleRequest(const json& request) {
         if (!params.contains("eu") || !params["eu"].is_boolean())
             return err(-32602, "missing/invalid 'eu' param");
         return okResult(cb_.setMistralEu(params["eu"].get<bool>()));
+    }
+    if (method == "setLocalServer") {
+        if (!cb_.setLocalServer) return err(-32603, "not ready");
+        if (!params.contains("address") || !params["address"].is_string())
+            return err(-32602, "missing/invalid 'address' param");
+        return okResult(cb_.setLocalServer(params["address"].get<std::string>()));
     }
     if (method == "hitTest") {
         if (!cb_.hitTest) return err(-32603, "not ready");

@@ -65,13 +65,13 @@ struct MCPCallbacks {
     std::function<nlohmann::json(const std::string&)> selectThread;
 
     // Set the active model by dropdown index (0=Kilo Free, then the
-    // DeepSeek, Mistral and Claude models; getPreferences lists the rows).
+    // DeepSeek, Mistral, Claude and local models; getPreferences lists the rows).
     // Persists via wxConfig. Returns {ok, modelIndex}.
     // Test hook for driving the provider switch programmatically.
     std::function<nlohmann::json(int)> setModel;
 
     // Returns {modelIndex, models, hasDeepseekKey, hasMistralKey,
-    // mistralEuEndpoint, enableGritHistory} — non-secret preferences snapshot
+    // mistralEuEndpoint, localServer, enableGritHistory} — non-secret preferences snapshot
     // useful for verifying persistence and key-presence in tests. The actual
     // key values are never returned over MCP.
     std::function<nlohmann::json()> getPreferences;
@@ -80,6 +80,11 @@ struct MCPCallbacks {
     // persisted, and the model list is fetched again from the endpoint now in
     // use. Returns {ok, mistralEuEndpoint}. Test hook.
     std::function<nlohmann::json(bool)> setMistralEu;
+
+    // Set the local model server's address, as the Settings field does: saved
+    // in its normalized form, and its model list is fetched. Empty removes
+    // it. Returns {ok, localServer}. Test hook.
+    std::function<nlohmann::json(const std::string&)> setLocalServer;
 
     // Test-only selection drivers. Let MCP-driven tests exercise the same
     // HitTest / selection state the mouse events use, without simulating
@@ -107,8 +112,10 @@ struct MCPCallbacks {
     // {started: false, reason: "streaming"} while a turn is in flight.
     std::function<nlohmann::json()> play;
 
-    // Put `text` in the input box without sending it, as typing would.
-    std::function<nlohmann::json(const std::string& text)> setInput;
+    // Put `text` in the input box without sending it, as typing would, and
+    // attach the image files `images`, as dropping them on the window would.
+    std::function<nlohmann::json(const std::string& text,
+                                 const std::vector<std::string>& images)> setInput;
 
     // Toggle a side panel ("editor", "import" or "threads") as its toolbar
     // button would, then return getPanes().

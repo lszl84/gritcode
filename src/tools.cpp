@@ -105,13 +105,25 @@ std::string ResolvePath(const std::string& path, const std::string& cwd) {
 
 // ---------------- file/shell tools ----------------
 
-std::string ToolReadFile(const nlohmann::json& args, const std::string& cwd) {
+// `imageHint` tells the model what to do with an image instead.
+std::string ToolReadFile(const nlohmann::json& args, const std::string& cwd,
+                         const char* imageHint) {
     std::string path = GetStringArg(args, "path");
     if (path.empty()) return "Error: missing 'path' argument";
     path = ResolvePath(path, cwd);
 
-    std::ifstream f(path);
+    std::ifstream f(path, std::ios::binary);
     if (!f) return "Error: cannot open " + path;
+
+    // As text a binary file is noise that fills the context.
+    std::string head(8192, '\0');
+    f.read(head.data(), (std::streamsize)head.size());
+    head.resize((size_t)f.gcount());
+    if (!SniffImageMime(head).empty()) return "Error: " + path + " is an image. " + imageHint;
+    if (head.find('\0') != std::string::npos)
+        return "Error: " + path + " is a binary file, not text.";
+    f.close();
+    f.open(path);  // from the start, as text
 
     std::ostringstream out;
     std::string line;
@@ -786,14 +798,24 @@ std::string ToolAskVision(const nlohmann::json& args, const std::string& cwd,
     auto keyOf = [](Preferences::Provider p) {
         return Preferences::GetApiKey(p).ToStdString(wxConvUTF8);
     };
+    const bool local = vision.provider == VisionProvider::Local;
+    if (local && vision.localTextOnly)
+        return "Error: the local model " + vision.localModel + " can't see "
+               "images. Images in a local model's thread are only sent to the "
+               "local server; ask the user to pick a local model with vision.";
     bool mistral = vision.provider == VisionProvider::Mistral;
     std::string key;
-    if (!mistral) {
+    if (local) {
+        key = keyOf(Preferences::Provider::Local);  // may be empty
+        if (key.empty())
+            key = Preferences::GetApiKeyPlaintext(Preferences::Provider::Local)
+                      .ToStdString(wxConvUTF8);
+    } else if (!mistral) {
         key = keyOf(Preferences::Provider::DeepSeek);
         mistral = key.empty() && vision.provider == VisionProvider::Any;
     }
     if (mistral) key = keyOf(Preferences::Provider::Mistral);
-    if (key.empty()) {
+    if (key.empty() && !local) {
         switch (vision.provider) {
         case VisionProvider::DeepSeek:
             return "Error: no DeepSeek API key configured (Settings). Images "
@@ -801,6 +823,7 @@ std::string ToolAskVision(const nlohmann::json& args, const std::string& cwd,
         case VisionProvider::Mistral:
             return "Error: no Mistral API key configured (Settings). Images "
                    "in a Mistral thread are only sent to Mistral.";
+        case VisionProvider::Local:
         case VisionProvider::Any:
             break;
         }
@@ -808,9 +831,11 @@ std::string ToolAskVision(const nlohmann::json& args, const std::string& cwd,
                "Vision requires one of them and is not available on the free "
                "tier.";
     }
-    const std::string url = mistral ? MistralChatUrl(vision.mistralEu)
-                                    : DeepseekChatUrl();
-    const std::string model = mistral ? kMistralVisionModel
+    const std::string url = local ? vision.localServer + "/chat/completions"
+                            : mistral ? MistralChatUrl(vision.mistralEu)
+                                      : DeepseekChatUrl();
+    const std::string model = local ? vision.localModel
+                              : mistral ? kMistralVisionModel
                                       : "deepseek-v4-flash-vision-exp";
 
     std::string dataUrl = "data:" + mime + ";base64," + Base64Encode(bytes);
@@ -832,7 +857,7 @@ std::string ToolAskVision(const nlohmann::json& args, const std::string& cwd,
     spec.method = "POST";
     spec.body = req.dump();
     spec.bodyContentType = "application/json";
-    spec.headers.push_back({"Authorization", "Bearer " + key});
+    if (!key.empty()) spec.headers.push_back({"Authorization", "Bearer " + key});
     spec.connectTimeoutSeconds = 30;
 
     WebResponse r = RequestSync(std::move(spec));
@@ -1000,7 +1025,7 @@ bool IsWriteTool(const std::string& name) {
     return name == "write_file" || name == "edit_file" || name == "run_project";
 }
 
-nlohmann::json GetToolDefinitions(bool includeGritHistory, bool subagent) {
+nlohmann::json GetToolDefinitions(bool includeGritHistory, bool subagent, ImageInput images) {
     using J = nlohmann::json;
     J tools = J::array();
 
@@ -1064,7 +1089,16 @@ nlohmann::json GetToolDefinitions(bool includeGritHistory, bool subagent) {
          {"properties", {{"url", StrParam("Absolute URL (https assumed if scheme is omitted).")}}},
          {"required", {"url"}}}));
 
-    tools.push_back(ToolDef(
+    if (IsInline(images)) tools.push_back(ToolDef(
+        "view_image",
+        "Look at a local image file (screenshot, chart, photo, etc.): the image "
+        "itself is added to the conversation. Use it for any image you need to "
+        "see, including ones you just created.",
+        {{"type", "object"},
+         {"properties", {{"path", StrParam("Path to the image file (png/jpg/gif/webp).")}}},
+         {"required", {"path"}}}));
+
+    if (images == ImageInput::AskVision) tools.push_back(ToolDef(
         "ask_vision",
         "Analyze a local image (screenshot, chart, photo, etc.) using a "
         "vision model and return a textual description. Use this to "
@@ -1376,10 +1410,15 @@ std::string DispatchTool(const std::string& name, const nlohmann::json& args,
                          const std::string& currentCwd,
                          bool enableGritHistory,
                          const std::string& threadId,
-                         const VisionRoute& vision) {
+                         const VisionRoute& vision,
+                         nlohmann::json* images) {
     if (token && token->cancelled.load()) return "[cancelled]";
     try {
-        if (name == "read_file")     return CapOutput(ToolReadFile(args, currentCwd));
+        if (name == "read_file")
+            return CapOutput(ToolReadFile(args, currentCwd,
+                images ? "Use view_image to see it."
+                : vision.localTextOnly ? "This model can't see images; it takes only text."
+                                       : "Use ask_vision to see it."));
         if (name == "write_file")    return CapOutput(ToolWriteFile(args, currentCwd));
         if (name == "edit_file")     return CapOutput(ToolEditFile(args, currentCwd));
         if (name == "bash")          return CapOutput(ToolBash(args, token, currentCwd));
@@ -1387,6 +1426,16 @@ std::string DispatchTool(const std::string& name, const nlohmann::json& args,
         if (name == "web_fetch")     return ToolWebFetch(args);   // already capped
         if (name == "ask_vision")
             return CapOutput(ToolAskVision(args, currentCwd, vision));
+        if (name == "view_image") {
+            if (!images)
+                return vision.localTextOnly
+                           ? "Error: this model can't see images; it takes only text."
+                           : "Error: view_image isn't available with this model. Use "
+                             "ask_vision with the same path.";
+            const std::string path = GetStringArg(args, "path");
+            if (path.empty()) return "Error: missing 'path' argument";
+            return ViewImage(ResolvePath(path, currentCwd), *images);
+        }
 
         if (name == "web_search")    return ToolWebSearch(args);  // already capped
         if (name == "grit_history_search" || name == "grit_history_fetch") {

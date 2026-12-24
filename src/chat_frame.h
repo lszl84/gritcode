@@ -18,6 +18,7 @@
 #include "md_parser.h"
 #include "mcp_server.h"
 #include "memory.h"
+#include "local_models.h"
 #include "mistral.h"
 #include "project_brief.h"
 #include "session_store.h"
@@ -42,11 +43,18 @@ class DebugWindow;
 struct RemoteModels {
     std::vector<std::string> deepseek;
     std::vector<MistralModel> mistral;
+    // The local server's models. No fallback list; keeps models the server
+    // no longer lists (see LocalModel::listed), so indices stay valid.
+    std::vector<LocalModel> local;
 };
+
+class wxTaskBarIcon;
 
 class ChatFrame : public wxFrame {
 public:
-    ChatFrame();
+    // Opens the last active thread, or a new one in `newThreadCwd` if that is
+    // given and exists.
+    explicit ChatFrame(const std::string& newThreadCwd = {});
     ~ChatFrame() override;
 
     // Handle files dropped onto the window (adds supported images).
@@ -81,6 +89,9 @@ private:
     std::vector<PendingImage> pendingImages_;
     wxPanel* imageRow_ = nullptr;
     wxSizer* imageSizer_ = nullptr;
+    // Below the thumbnails, when the selected model can't see images.
+    wxStaticText* imageWarning_ = nullptr;
+    void UpdateImageWarning();
 
     // A queued user message plus any images attached to it.
     struct QueuedMessage {
@@ -122,6 +133,7 @@ private:
         std::string name;
         std::string argsJson;  // raw arguments string for display
         std::string result;
+        nlohmann::json images = nlohmann::json::array();  // what view_image looked at
     };
 
     // One conversation. Several threads can run at once (one running turn per
@@ -188,6 +200,13 @@ private:
         // Model id of the in-flight OpenAI-style completion, recorded on the
         // assistant messages it produces.
         std::string requestModel;
+        // How that completion gets the thread's images, and whether any went
+        // out in user messages or tool results.
+        ImageInput imageInput = ImageInput::AskVision;
+        bool sentImages = false;
+        bool sentToolImages = false;
+        // Set once its local server refused images sent the better way.
+        ImageInput imageFallback = ImageInput::Inline;
 
         StreamingWebRequest request;
         // Feeds streamed assistant text to the canvas while the thread is shown.
@@ -322,14 +341,16 @@ private:
     MemoryDB memory_;
 
     // Selected model index (not the dropdown row; see RouteForIndex). 0 is
-    // Kilo Free, indices >= 1 map into remoteModels_.deepseek, and the Claude
-    // and Mistral entries have their own index ranges. Each remoteModels_
+    // Kilo Free, indices >= 1 map into remoteModels_.deepseek, and the Claude,
+    // Mistral and local entries have their own index ranges. Each remoteModels_
     // list is that provider's live GET /models result when available,
     // otherwise empty — and an empty list means the dropdown uses the
     // provider's hardcoded fallback instead. A live list and its fallback
     // are never shown together.
     int currentModelIndex_ = 0;
     RemoteModels remoteModels_;
+    // The model index of each dropdown row, as RebuildModelChoice filled it.
+    std::vector<int> modelRows_;
 
     // Play-button runs, one per folder, each on its own worker, so a
     // long-running dev server blocks neither tool dispatch nor another
@@ -354,6 +375,13 @@ private:
     std::thread remoteModelsWorker_;
     WebCancelToken remoteModelsCancel_;
 
+    // The same for the local server's list, on its own so that a server that
+    // doesn't answer holds up nothing else.
+    std::thread localModelsWorker_;
+    WebCancelToken localModelsCancel_;
+    bool localModelsFetching_ = false;  // GUI thread only
+    std::chrono::steady_clock::time_point localModelsFetched_{};
+
     // Graceful close — see OnClose.
     void RestoreSession();       // renders the active thread into the canvas + clears loading
 
@@ -375,6 +403,9 @@ private:
     // happen on a background thread; mutations bounce back to the GUI thread
     // via CallAfter, reads block via std::promise resolved from the GUI side.
     MCPServer mcp_;
+#ifdef __WXOSX__
+    std::unique_ptr<wxTaskBarIcon> dockMenu_;
+#endif
 
     // Build the JSON snapshot the MCP getConversation method returns. Must be
     // called on the GUI thread.
@@ -413,6 +444,11 @@ private:
     // worker thread and put them in the dropdown. Skips a provider without
     // an API key.
     void FetchRemoteModelsAsync();
+    // Fetch the local server's model list and put it in the dropdown. With
+    // no server set up, takes its models out.
+    void FetchLocalModelsAsync();
+    // Selects a model and saves the choice.
+    void PickModel(int modelIndex);
     void OnSettings(wxCommandEvent&);
     void OnCanvasLink(wxCommandEvent& e);
     void OnPlay(wxCommandEvent&);
@@ -686,6 +722,7 @@ private:
     void PruneToolOutputs(nlohmann::json& tail) const;
     void EmitImageBlock(Thread& t, const std::string& hash, const std::string& mime,
                         const std::string& name);
+    void EmitImageBlocks(Thread& t, const nlohmann::json& images);  // a message's `images`
     Block MakeImageBlock(const std::string& hash, const std::string& mime, const std::string& name);
     // Markdown stream for the thread's in-flight reply: its blocks go to the
     // canvas while the thread is shown and are dropped otherwise.
@@ -722,8 +759,10 @@ private:
     bool MaybeCompactThenSend(Thread& t);
     // Index into t.history marking the start of the verbatim tail (the most
     // recent ~kTailBudgetTokens of non-summary, non-system, non-compacted
-    // messages). Messages before this index are the head to summarize.
-    static int SelectTailSplit(const Thread& t);
+    // messages). Messages before this index are the head to summarize. Never
+    // separates tool results from their calls; to keep both, the tail may
+    // grow to `maxTokens`.
+    static int SelectTailSplit(const Thread& t, int maxTokens);
     // Fires the summary stream request. The head [0..splitIdx) of
     // t.history is summarized into a single user-role message.
     void RunSummaryThenSend(Thread& t, int splitIdx);

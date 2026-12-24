@@ -14,7 +14,9 @@
 #include "debug_window.h"
 #include "syntax.h"
 #ifdef __WXOSX__
+#include "mac_instance.h"
 #include "mac_style.h"
+#include <wx/taskbar.h>
 #endif
 #include <wx/clipbrd.h>
 #include <wx/dataobj.h>
@@ -170,6 +172,11 @@ int EstimatePromptTokens(const nlohmann::json& messages) {
         if (!m.is_object()) continue;
         if (m.contains("content") && m["content"].is_string())
             promptChars += m["content"].get_ref<const std::string&>().size();
+        // Text beside images; SelectInlineImages counts the images.
+        if (m.contains("content") && m["content"].is_array())
+            for (const auto& part : m["content"])
+                if (part.contains("text") && part["text"].is_string())
+                    promptChars += part["text"].get_ref<const std::string&>().size();
         if (m.contains("reasoning_content") && m["reasoning_content"].is_string())
             promptChars += m["reasoning_content"].get_ref<const std::string&>().size();
         if (m.contains("tool_calls") && m["tool_calls"].is_array()) {
@@ -283,8 +290,8 @@ private:
 // Per-model routing config. Resolved fresh at each StartCompletion so a model
 // change during a tool-call loop applies on the next request.
 struct ModelRoute {
-    const char* url;
-    const char* model;
+    std::string url;
+    std::string model;
     bool needsApiKey;
     Preferences::Provider provider;  // only valid when needsApiKey
     // Output ceiling, matching OpenCode's OUTPUT_TOKEN_MAX (32K). Leaving it
@@ -301,19 +308,27 @@ struct ModelRoute {
     // Runs through the user's Claude Code CLI instead of an HTTP endpoint;
     // url/needsApiKey/maxTokens don't apply.
     bool claudeCli = false;
+    // The user's own server (see local_models.h). needsApiKey is false: a key
+    // is sent when there is one, and nothing is refused without.
+    bool local = false;
+    LocalModel::Vision vision = LocalModel::Vision::Unknown;  // for `local`
+
+    // The model's id as threads record it.
+    std::string RecordId() const { return local ? LocalRecordId(model) : model; }
 };
 
 // A model index names a model independently of the dropdown layout, and is
 // what gets persisted: 0 is always the free tier (Kilo Gateway), 1.. map into
 // the DeepSeek list — which is either the live GET /models result
 // (remoteModels_) or the hardcoded fallback below, never both —
-// kClaudeIndexBase.. are the Claude entries and kMistralIndexBase.. map into
-// the Mistral list, live or fallback like DeepSeek's. The dropdown shows
-// DeepSeek, then Mistral, then Claude, so a row depends on how many models
-// are listed before it; ModelRowForIndex / ModelIndexForRow convert.
+// kClaudeIndexBase.. are the Claude entries, kMistralIndexBase.. map into the
+// Mistral list, live or fallback like DeepSeek's, and kLocalIndexBase.. into
+// the local server's list. ChatFrame::modelRows_ says which index each
+// dropdown row shows.
 constexpr int kModelKiloFree = 0;
 constexpr int kClaudeIndexBase = 100;
 constexpr int kMistralIndexBase = 200;  // also in preferences.cpp
+constexpr int kLocalIndexBase = 300;
 
 // Claude models, run through the user's own Claude Code CLI.
 struct ClaudeModelEntry {
@@ -350,26 +365,12 @@ const std::vector<MistralModel>& MistralModels(const RemoteModels& remoteModels)
                                         : remoteModels.mistral;
 }
 
-// Dropdown row for a model index, or -1 when that model isn't listed (a
-// DeepSeek or Mistral index past the end of the current list).
-int ModelRowForIndex(int idx, const RemoteModels& remoteModels) {
-    const int dsCount = (int)DeepseekModels(remoteModels).size();
-    const int miCount = (int)MistralModels(remoteModels).size();
-    if (idx >= kMistralIndexBase)
-        return idx - kMistralIndexBase < miCount ? 1 + dsCount + (idx - kMistralIndexBase)
-                                                 : -1;
-    if (idx >= kClaudeIndexBase && idx < kClaudeIndexBase + kClaudeModelCount)
-        return 1 + dsCount + miCount + (idx - kClaudeIndexBase);
-    if (idx >= 0 && idx <= dsCount) return idx;
-    return -1;
-}
-
-int ModelIndexForRow(int row, const RemoteModels& remoteModels) {
-    const int dsCount = (int)DeepseekModels(remoteModels).size();
-    const int miCount = (int)MistralModels(remoteModels).size();
-    if (row <= dsCount) return row;
-    if (row <= dsCount + miCount) return kMistralIndexBase + (row - 1 - dsCount);
-    return kClaudeIndexBase + (row - 1 - dsCount - miCount);
+// The context window to use for a local model: what its server reports, or
+// an assumed one, within the limit set in Settings.
+int LocalWindow(const LocalModel& m) {
+    const int limit = Preferences::GetLocalContextLimit();
+    if (m.contextWindow <= 0) return limit > 0 ? limit : kLocalDefaultContext;
+    return limit > 0 ? std::min(limit, m.contextWindow) : m.contextWindow;
 }
 
 // The free model's endpoint. GRIT_FREE_MODEL_URL overrides it: a test/dev
@@ -399,14 +400,34 @@ ModelRoute RouteForIndex(int idx, const RemoteModels& remoteModels) {
                 /*claudeCli=*/true};
     }
 
+    if (idx >= kLocalIndexBase) {
+        // Always a local route, even for a model or server that is gone: the
+        // request then fails and says so. Falling through to the free model
+        // would send a conversation meant for this machine to a hosted one.
+        ModelRoute route{.needsApiKey = false,
+                         .provider = Preferences::Provider::Local,
+                         .maxTokens = kOutputTokenMax,
+                         .contextWindow = kLocalDefaultContext,
+                         .local = true};
+        if (const std::string server = Preferences::GetLocalServer(); !server.empty())
+            route.url = server + "/chat/completions";
+        const size_t i = (size_t)(idx - kLocalIndexBase);
+        if (i < remoteModels.local.size()) {
+            route.model = remoteModels.local[i].id;
+            route.contextWindow = LocalWindow(remoteModels.local[i]);
+            route.vision = remoteModels.local[i].vision;
+        }
+        return route;
+    }
+
     if (idx >= kMistralIndexBase) {
         const std::vector<MistralModel>& models = MistralModels(remoteModels);
         size_t i = (size_t)(idx - kMistralIndexBase);
         if (i < models.size()) {
             // The endpoint is read here, for each request, so a change in
             // Settings applies from the next one.
-            return {MistralChatUrl(Preferences::GetMistralEuEndpoint()).c_str(),
-                    models[i].id.c_str(), true,
+            return {MistralChatUrl(Preferences::GetMistralEuEndpoint()),
+                    models[i].id, true,
                     Preferences::Provider::Mistral, kOutputTokenMax,
                     models[i].contextWindow};
         }
@@ -418,8 +439,8 @@ ModelRoute RouteForIndex(int idx, const RemoteModels& remoteModels) {
     const std::vector<std::string>& models = DeepseekModels(remoteModels);
     size_t i = (size_t)(idx - 1);
     if (i < models.size()) {
-        return {DeepseekChatUrl().c_str(),
-                models[i].c_str(), true, Preferences::Provider::DeepSeek,
+        return {DeepseekChatUrl(),
+                models[i], true, Preferences::Provider::DeepSeek,
                 kOutputTokenMax, 1000000};
     }
 
@@ -447,6 +468,22 @@ wxString RemoteModelLabel(const std::string& id) {
     return wxString::FromUTF8("DeepSeek " + s);
 }
 
+// The API key to send on a route, empty for none. A local server's may be in
+// the plaintext store, and may not exist at all.
+std::string RouteApiKey(const ModelRoute& route) {
+    if (!route.needsApiKey && !route.local) return std::string();
+    wxString key = Preferences::GetApiKey(route.provider);
+    if (key.IsEmpty() && route.local) key = Preferences::GetApiKeyPlaintext(route.provider);
+    return key.utf8_string();
+}
+
+// How long a request may go without a byte. A half-closed stream would
+// otherwise hang forever. 60 s rides out a hosted model's slow first token; a
+// local one may first have to load the model and then read a long prompt.
+int RouteIdleTimeout(const ModelRoute& route) {
+    return route.local ? 600 : 60;
+}
+
 // Route for an OpenAI-style completion (the first request of a turn or a
 // tool-loop continuation). Switching the dropdown to Claude mid tool loop
 // can't hand that loop to Claude Code, so it finishes on the model the turn
@@ -462,9 +499,11 @@ ModelRoute CompletionRoute(int currentIdx, int turnIdx,
 // Model index for a subagent started by a turn on `parentModel`: a DeepSeek
 // Pro model's matching Flash model when listed (a fraction of the price),
 // otherwise the parent's own model (`parentIdx` when it isn't a listed
-// DeepSeek model, which covers Mistral).
+// DeepSeek model, which covers Mistral and local models).
 int SubagentModelIndex(const std::string& parentModel, int parentIdx,
                        const RemoteModels& remoteModels) {
+    // Whatever it is called, a local model's work stays on the local server.
+    if (IsLocalRecordId(parentModel)) return parentIdx;
     const auto& ds = DeepseekModels(remoteModels);
     auto indexOf = [&ds](const std::string& id) {
         auto it = std::ranges::find(ds, id);
@@ -491,11 +530,11 @@ constexpr const char* kSubagentNote =
 
 // Model that writes a project brief: one of the provider the user picked,
 // so the folder's README and file names go to no one else. DeepSeek: its
-// Flash model (cheap and fast); Claude: Sonnet, through the CLI; Mistral and
-// the free model: the model itself.
+// Flash model (cheap and fast); Claude: Sonnet, through the CLI; Mistral, local
+// models and the free model: the model itself.
 int BriefModelIndex(int idx, const RemoteModels& remoteModels) {
     const ModelRoute route = RouteForIndex(idx, remoteModels);
-    if (!route.claudeCli) return SubagentModelIndex(route.model, idx, remoteModels);
+    if (!route.claudeCli) return SubagentModelIndex(route.RecordId(), idx, remoteModels);
     for (int i = 0; i < kClaudeModelCount; ++i)
         if (std::string_view(kClaudeModels[i].id).find("sonnet") != std::string_view::npos)
             return kClaudeIndexBase + i;
@@ -512,6 +551,58 @@ std::string StringField(const nlohmann::json& m, const char* key) {
     return it->get<std::string>();
 }
 
+// Request messages with each compaction summary (stored as an assistant
+// message) moved into the user turn after it, or made a user turn of its own.
+// After a compaction in the middle of a tool loop an assistant message
+// follows it, and of two adjacent assistant messages only the last is sent;
+// some chat templates (Qwen's) also refuse a conversation with no user turn.
+// Tool results right after a summary answer calls that were summarized away,
+// which APIs refuse, so they are left out (SelectTailSplit no longer cuts
+// there, but saved threads can have such a cut).
+nlohmann::json SummariesAsUserTurns(const nlohmann::json& messages) {
+    nlohmann::json out = nlohmann::json::array();
+    std::string summary;
+    for (const auto& m : messages) {
+        if (m.is_object() && m.value("isSummary", false)) {
+            if (!summary.empty()) summary += "\n\n";
+            summary += StringField(m, "content");
+            continue;
+        }
+        nlohmann::json next = m;
+        const std::string role = StringField(m, "role");
+        if (!summary.empty() && role != "system") {
+            if (role == "tool") continue;
+            if (role == "user")
+                next["content"] = summary + "\n\n" + StringField(m, "content");
+            else
+                out.push_back({{"role", "user"}, {"content", summary}});
+            summary.clear();
+        }
+        out.push_back(std::move(next));
+    }
+    if (!summary.empty()) out.push_back({{"role", "user"}, {"content", summary}});
+    return out;
+}
+
+// How a route's model gets the images of a thread. `fallback` is what the
+// thread's server turned out to take (Thread::imageFallback).
+ImageInput ImageInputFor(const ModelRoute& route, ImageInput fallback) {
+    if (!route.local || route.vision == LocalModel::Vision::Unknown) return ImageInput::AskVision;
+    return route.vision == LocalModel::Vision::Yes ? fallback : ImageInput::None;
+}
+
+// "[image: PATH]" lines for a message's images, for transcripts.
+std::string ImageLines(const nlohmann::json& m) {
+    std::string out;
+    if (!m.contains("images") || !m["images"].is_array()) return out;
+    for (const auto& img : m["images"]) {
+        const std::string path =
+            ImageStore::PathFor(StringField(img, "sha256"), StringField(img, "mime"));
+        if (!path.empty()) out += "[image: " + path + "]\n";
+    }
+    return out;
+}
+
 bool IsClaudeModelId(const std::string& id) {
     return id.rfind("claude-", 0) == 0;
 }
@@ -519,6 +610,7 @@ bool IsClaudeModelId(const std::string& id) {
 // The provider ask_vision uses for a model's tool calls: the model's own, so
 // a thread's images go where its conversation goes. The free model has none.
 VisionProvider VisionProviderFor(const std::string& modelId) {
+    if (IsLocalRecordId(modelId)) return VisionProvider::Local;
     if (IsMistralModelId(modelId)) return VisionProvider::Mistral;
     if (modelId.rfind("deepseek-", 0) == 0) return VisionProvider::DeepSeek;
     return VisionProvider::Any;
@@ -527,6 +619,8 @@ VisionProvider VisionProviderFor(const std::string& modelId) {
 // Dropdown-style label for a model id recorded in history ("model" field).
 wxString ModelLabelForId(const std::string& id) {
     if (id == "kilo-auto/free") return "Kilo Free";
+    if (IsLocalRecordId(id))
+        return "Local: " + wxString::FromUTF8(LocalModelName(LocalIdFromRecord(id)));
     for (const auto& c : kClaudeModels) {
         if (id == c.id) return c.label;
     }
@@ -703,7 +797,7 @@ std::string HandoverTranscript(const std::vector<nlohmann::json>& h,
         }
         if (role == "tool") {
             out += "[tool result " + StringField(m, "name") + "]\n"
-                   + Truncated(StringField(m, "content"), 2000) + "\n\n";
+                   + Truncated(StringField(m, "content"), 2000) + "\n" + ImageLines(m) + "\n";
             continue;
         }
         out += "--- " + role;
@@ -1203,7 +1297,7 @@ constexpr int kDefaultWidth = 640;
 constexpr int kDefaultWidth = 600;
 #endif
 
-ChatFrame::ChatFrame()
+ChatFrame::ChatFrame(const std::string& newThreadCwd)
     : wxFrame(nullptr, wxID_ANY, "gritcode",
               wxDefaultPosition, wxSize(kDefaultWidth, 850)) {
     PERF_SCOPE("ChatFrame::ctor");
@@ -1256,6 +1350,15 @@ ChatFrame::ChatFrame()
     modelChoice_ = new wxChoice(panel, ID_MODEL);
     modelChoice_->SetMinSize(FromDIP(wxSize(150, -1)));
     currentModelIndex_ = Preferences::GetLastModelIndex();
+    if (currentModelIndex_ >= kLocalIndexBase) {
+        // The local model picked last starts the list, so it stays selected
+        // whether or not its server is up yet.
+        remoteModels_.local.push_back({.id = Preferences::GetLocalModelId(),
+                                       .contextWindow = Preferences::GetLocalModelWindow(),
+                                       .listed = false});
+        currentModelIndex_ = kLocalIndexBase;
+        Preferences::SetLastModelIndex(currentModelIndex_);  // its place in the new list
+    }
     RebuildModelChoice();
     settingsBtn_ = new wxBitmapButton(panel, ID_SETTINGS, bbSettings,
                                       wxDefaultPosition, kBtnSize,
@@ -1314,6 +1417,8 @@ ChatFrame::ChatFrame()
     imageSizer_ = new wxWrapSizer(wxHORIZONTAL);
     imageRow_->SetSizer(imageSizer_);
     imageRow_->Hide();
+    imageWarning_ = new wxStaticText(panel, wxID_ANY, wxString());
+    imageWarning_->Hide();
 
     auto* inputRow = new wxBoxSizer(wxHORIZONTAL);
     input_ = new wxTextCtrl(panel, ID_INPUT, "",
@@ -1339,6 +1444,7 @@ ChatFrame::ChatFrame()
 #endif
     outer->Add(chipRow_, 0, wxEXPAND | wxTOP, 4);
     outer->Add(imageRow_, 0, wxEXPAND | wxTOP, 4);
+    outer->Add(imageWarning_, 0, wxEXPAND | wxTOP, 4);
     outer->Add(inputRow, 0, wxEXPAND);
     outer->Add(toolbarRow, 0, wxEXPAND | wxTOP, 4);
 
@@ -1569,6 +1675,7 @@ ChatFrame::ChatFrame()
     // Open the FTS5 memory index. Failure (e.g. read-only home) is silent;
     // grit_history_search returns "Memory index unavailable" in that case.
     { PERF_SCOPE("MemoryDB::Open"); memory_.Open(MemoryDB::DefaultPath()); }
+    const bool freshThread = !newThreadCwd.empty() && wxDirExists(wxString::FromUTF8(newThreadCwd));
     { PERF_SCOPE("RestoreLastSession");
     // Open the last active thread. An index written by 0.5.x only names the
     // folder, whose first thread is used; with no index at all, the most
@@ -1582,6 +1689,10 @@ ChatFrame::ChatFrame()
     }
     if (cwd.empty()) cwd = DefaultCwd();
     if (id.empty()) id = SessionStore::IdForCwd(cwd);
+    if (freshThread) {
+        cwd = newThreadCwd;
+        id = SessionStore::NewThreadId();
+    }
     OpenThread(id, cwd);
     activeCwd_ = Active().cwd;
     } // RestoreLastSession
@@ -1594,6 +1705,15 @@ ChatFrame::ChatFrame()
         if (destroying_.load()) return;
         SetupFsWatcher();
     });
+    if (freshThread) {
+        CallAfter([this, id = Active().id] {  // as NewThread does
+            Thread* t = Find(id);
+            if (destroying_.load() || !t) return;
+            if (store_.LoadBrief(t->cwd).empty() && WriteProjectBrief(t->cwd)
+                && &Active() == t)
+                AddBriefNotice(*t);
+        });
+    }
 
     // Large sessions show a centered placeholder first and render the canvas
     // after that placeholder has actually painted (the canvas invokes the
@@ -1639,7 +1759,7 @@ ChatFrame::ChatFrame()
     modelChoice_->Bind(wxEVT_CHOICE, &ChatFrame::OnModelChoice, this);
     modelChoice_->Bind(wxEVT_CONTEXT_MENU, &ChatFrame::OnModelContextMenu, this);
     Bind(wxEVT_MENU,
-         [this](wxCommandEvent&) { FetchRemoteModelsAsync(); },
+         [this](wxCommandEvent&) { FetchRemoteModelsAsync(); FetchLocalModelsAsync(); },
          ID_MODEL_REFRESH);
     Bind(wxEVT_SYS_COLOUR_CHANGED,
          [this](wxSysColourChangedEvent& e) { ApplyTheme(); e.Skip(); });
@@ -1681,6 +1801,10 @@ ChatFrame::ChatFrame()
                 {"pendingQueue", std::move(queue)},
                 {"continueQueueVisible", continueQueueBtn_->IsShown()},
                 {"input", input_->GetValue().utf8_string()},
+                {"attached", (int)pendingImages_.size()},
+                {"imageWarning", imageWarning_->IsShown()
+                                     ? imageWarning_->GetLabelText().utf8_string()
+                                     : std::string()},
             };
         });
     };
@@ -1791,9 +1915,8 @@ ChatFrame::ChatFrame()
             // `idx` is a dropdown row, as a user would pick it.
             if (idx < 0 || idx >= (int)modelChoice_->GetCount())
                 return {{"ok", false}, {"reason", "out of range"}};
-            currentModelIndex_ = ModelIndexForRow(idx, remoteModels_);
             modelChoice_->SetSelection(idx);
-            Preferences::SetLastModelIndex(currentModelIndex_);
+            PickModel(modelRows_[idx]);
             return {{"ok", true}, {"modelIndex", currentModelIndex_}};
         });
     };
@@ -1811,6 +1934,7 @@ ChatFrame::ChatFrame()
                 {"hasMistralKey",
                  Preferences::HasApiKey(Preferences::Provider::Mistral)},
                 {"mistralEuEndpoint", Preferences::GetMistralEuEndpoint()},
+                {"localServer", Preferences::GetLocalServer()},
                 {"enableGritHistory", Preferences::GetEnableGritHistory()},
             };
         });
@@ -1821,6 +1945,13 @@ ChatFrame::ChatFrame()
             Preferences::SetMistralEuEndpoint(eu);
             FetchRemoteModelsAsync();
             return {{"ok", true}, {"mistralEuEndpoint", eu}};
+        });
+    };
+    cb.setLocalServer = [this, guiSync](const std::string& address) -> nlohmann::json {
+        return guiSync([this, address]() -> nlohmann::json {
+            Preferences::SetLocalServer(NormalizeLocalServer(address));
+            FetchLocalModelsAsync();
+            return {{"ok", true}, {"localServer", Preferences::GetLocalServer()}};
         });
     };
     cb.hitTest = [this, guiSync](int x, int y) -> nlohmann::json {
@@ -1970,9 +2101,13 @@ ChatFrame::ChatFrame()
             return {{"ok", true}, {"promptCount", promptCount}};
         });
     };
-    cb.setInput = [this, guiSync](const std::string& text) -> nlohmann::json {
-        return guiSync([this, text]() -> nlohmann::json {
+    cb.setInput = [this, guiSync](const std::string& text,
+                                  const std::vector<std::string>& images) -> nlohmann::json {
+        return guiSync([this, text, images]() -> nlohmann::json {
             input_->SetValue(wxString::FromUTF8(text));
+            wxArrayString files;
+            for (const auto& path : images) files.Add(wxString::FromUTF8(path));
+            if (!files.empty()) AddDroppedFiles(files);
             return {{"ok", true}};
         });
     };
@@ -2050,11 +2185,29 @@ ChatFrame::ChatFrame()
 #ifdef __WXOSX__
     // Tahoe look: native styling only, the layout above stays shared.
     ApplyMacStyle({this, canvas_, sendBtn_, importPanel_});
+
+    auto* fileMenu = new wxMenu;
+    fileMenu->Append(wxID_NEW, "New Window\tCtrl+N");  // Cmd-N
+    auto* menuBar = new wxMenuBar;
+    menuBar->Append(fileMenu, "&File");
+    SetMenuBar(menuBar);
+    Bind(wxEVT_MENU, [this](wxCommandEvent&) { LaunchNewInstance(activeCwd_); }, wxID_NEW);
+    dockMenu_ = MakeDockMenu([this] { LaunchNewInstance(activeCwd_); });
 #endif
 
     // Discover the providers' current model ids (e.g. a newly shipped flash)
     // and put them in the dropdown. No-op when no API key is configured.
     FetchRemoteModelsAsync();
+    FetchLocalModelsAsync();
+    // The user may have started the local server or loaded another model
+    // since: look again when they come back to the window.
+    Bind(wxEVT_ACTIVATE, [this](wxActivateEvent& e) {
+        e.Skip();
+        if (!e.GetActive() || localModelsFetching_ || Preferences::GetLocalServer().empty())
+            return;
+        if (std::chrono::steady_clock::now() - localModelsFetched_ > std::chrono::seconds(10))
+            FetchLocalModelsAsync();
+    });
 }
 
 void ChatFrame::RestoreSession() {
@@ -2106,6 +2259,23 @@ void ChatFrame::RebuildImageRow() {
     imageRow_->Show(any);
     imageRow_->GetContainingSizer()->Layout();
     if (auto* fs = GetSizer()) fs->Layout();
+    UpdateImageWarning();
+}
+
+void ChatFrame::UpdateImageWarning() {
+    if (!imageWarning_) return;  // still being built
+    const ModelRoute route = RouteForIndex(currentModelIndex_, remoteModels_);
+    wxString text;
+    if (!pendingImages_.empty()
+        && ImageInputFor(route, ImageInput::Inline) == ImageInput::None)
+        text = wxString::FromUTF8("\xE2\x9A\xA0 ") + ModelLabelForId(route.RecordId())
+               + " can't see images. Pick a model with vision.";
+    if (text == imageWarning_->GetLabelText()) return;
+    imageWarning_->SetLabelText(text);
+    if (const int w = imageWarning_->GetContainingSizer()->GetSize().x; w > 0 && !text.empty())
+        imageWarning_->Wrap(w);
+    imageWarning_->Show(!text.empty());
+    imageWarning_->GetContainingSizer()->Layout();
 }
 
 void ChatFrame::RemovePendingImageByHash(const std::string& hash) {
@@ -2223,7 +2393,9 @@ ChatFrame::~ChatFrame() {
     for (PlayRun& run : plays_) StopPlay(run);
     if (persistWorker_.joinable()) persistWorker_.join();
     remoteModelsCancel_.cancelled.store(true);
+    localModelsCancel_.cancelled.store(true);
     if (remoteModelsWorker_.joinable()) remoteModelsWorker_.join();
+    if (localModelsWorker_.joinable()) localModelsWorker_.join();
 }
 
 nlohmann::json ChatFrame::BuildBlocksSnapshot() const {
@@ -2330,7 +2502,13 @@ void ChatFrame::OnClose(wxCloseEvent& evt) {
             evt.Veto();
             return;
         }
-        Persist(Active());
+        // An added thread that was never used leaves nothing behind.
+        const Thread& t = Active();
+        if (t.id == SessionStore::IdForCwd(t.cwd)
+            || std::ranges::any_of(t.history, IsUserTurn)) {
+            store_.SetLastActive(t.cwd, t.id);
+            Persist(Active());
+        }
         evt.Skip();
     }
 }
@@ -2843,13 +3021,12 @@ bool ChatFrame::WriteProjectBrief(const std::string& cwd) {
     const BriefModel model{
         .url = route.url,
         .model = route.model,
-        .apiKey = route.needsApiKey
-                      ? Preferences::GetApiKey(route.provider).utf8_string()
-                      : std::string(),
+        .apiKey = RouteApiKey(route),
         .deepseek = route.needsApiKey
                     && route.provider == Preferences::Provider::DeepSeek,
+        .local = route.local,
         .claudeExe = route.claudeCli ? FindClaudeExecutable() : std::string(),
-        .label = ModelLabelForId(route.model),
+        .label = ModelLabelForId(route.RecordId()),
     };
     job->writer = model.label;
     job->running = true;
@@ -2991,6 +3168,7 @@ void ChatFrame::RestoreCanvasFromHistory() {
                     // Find the matching tool result. It should be in the next
                     // few messages with role=tool and matching tool_call_id.
                     std::string result;
+                    const nlohmann::json* viewed = nullptr;
                     for (size_t j = i + 1; j < t.history.size(); ++j) {
                         const auto& r = t.history[j];
                         if (r.value("role", std::string{}) != "tool") continue;
@@ -2998,9 +3176,11 @@ void ChatFrame::RestoreCanvasFromHistory() {
                         if (r.contains("content") && r["content"].is_string()) {
                             result = r["content"].get<std::string>();
                         }
+                        if (r.contains("images") && r["images"].is_array()) viewed = &r["images"];
                         break;
                     }
                     RenderToolBlock(t, name, args, result, StringField(tc, "thread"));
+                    if (viewed) EmitImageBlocks(t, *viewed);
                 }
             }
             continue;
@@ -3035,31 +3215,93 @@ void ChatFrame::RestoreCanvasFromHistory() {
 
 void ChatFrame::OnModelChoice(wxCommandEvent& evt) {
     int sel = evt.GetSelection();
-    if (sel < 0) return;
-    currentModelIndex_ = ModelIndexForRow(sel, remoteModels_);
-    Preferences::SetLastModelIndex(currentModelIndex_);
+    if (sel < 0 || sel >= (int)modelRows_.size()) return;
+    PickModel(modelRows_[sel]);
+}
+
+void ChatFrame::PickModel(int modelIndex) {
+    currentModelIndex_ = modelIndex;
+    if (const size_t i = (size_t)(modelIndex - kLocalIndexBase);
+        modelIndex >= kLocalIndexBase && i < remoteModels_.local.size())
+        Preferences::SetLocalModel(remoteModels_.local[i].id,
+                                   remoteModels_.local[i].contextWindow);
+    Preferences::SetLastModelIndex(modelIndex);
+    UpdateImageWarning();
 }
 
 void ChatFrame::RebuildModelChoice() {
     if (!modelChoice_) return;
-    modelChoice_->Clear();
-    modelChoice_->Append("Kilo Free");
+    wxArrayString labels;
+    modelRows_.clear();
+    auto add = [&](const wxString& label, int modelIndex) {
+        labels.Add(label);
+        modelRows_.push_back(modelIndex);
+    };
+    add("Kilo Free", kModelKiloFree);
     // DeepSeek models come from one source only: the live list when the
     // fetch succeeded, the hardcoded fallback otherwise. They are never
     // concatenated, so a renamed model can't show up twice.
-    for (const auto& id : DeepseekModels(remoteModels_))
-        modelChoice_->Append(RemoteModelLabel(id));
+    int next = 1;
+    for (const auto& id : DeepseekModels(remoteModels_)) add(RemoteModelLabel(id), next++);
+    next = kMistralIndexBase;
     for (const auto& m : MistralModels(remoteModels_))
-        modelChoice_->Append(wxString::FromUTF8(MistralModelLabel(m.id)));
-    for (const auto& c : kClaudeModels) modelChoice_->Append(c.label);
+        add(wxString::FromUTF8(MistralModelLabel(m.id)), next++);
+    next = kClaudeIndexBase;
+    for (const auto& c : kClaudeModels) add(c.label, next++);
+    // Local models: what the server has now, and the selected one even when
+    // the server is down.
+    next = kLocalIndexBase;
+    for (const auto& m : remoteModels_.local) {
+        const int index = next++;
+        if (!m.listed && index != currentModelIndex_) continue;
+        wxString label = ModelLabelForId(LocalRecordId(m.id));
+        // Two models of the same name from different publishers.
+        if (labels.Index(label) != wxNOT_FOUND) label = "Local: " + wxString::FromUTF8(m.id);
+        add(label, index);
+    }
+    // Refilling a dropdown the user has open would close it, so only for a
+    // change (the local list is fetched again and again).
+    if (labels != modelChoice_->GetStrings()) modelChoice_->Set(labels);
 
     // currentModelIndex_ is the *desired* selection and may name a dynamic
     // entry that hasn't arrived yet (or just disappeared). Clamp only for
     // display so the dropdown never renders unselected; routing falls back
     // to Kilo Free for an out-of-range index.
-    int sel = ModelRowForIndex(currentModelIndex_, remoteModels_);
-    if (sel < 0 || sel >= (int)modelChoice_->GetCount()) sel = 0;
-    modelChoice_->SetSelection(sel);
+    const auto row = std::ranges::find(modelRows_, currentModelIndex_);
+    modelChoice_->SetSelection(row == modelRows_.end() ? 0 : (int)(row - modelRows_.begin()));
+}
+
+void ChatFrame::FetchLocalModelsAsync() {
+    if (localModelsWorker_.joinable()) {
+        localModelsCancel_.cancelled.store(true);
+        localModelsWorker_.join();
+    }
+    const std::string server = Preferences::GetLocalServer();
+    if (server.empty()) {
+        localModelsFetching_ = false;
+        MergeLocalModels(remoteModels_.local, {});
+        RebuildModelChoice();
+        return;
+    }
+    localModelsCancel_.cancelled.store(false);
+    localModelsFetching_ = true;
+    const std::string key = RouteApiKey({.provider = Preferences::Provider::Local,
+                                         .local = true});
+    localModelsWorker_ = std::thread([this, server, key] {
+        LocalModelsResult result = FetchLocalModels(server, key, &localModelsCancel_);
+        if (localModelsCancel_.cancelled.load()) return;
+        CallAfter([this, server, result = std::move(result)]() mutable {
+            // Superseded by a fetch from another server.
+            if (destroying_.load() || server != Preferences::GetLocalServer()) return;
+            localModelsFetching_ = false;
+            localModelsFetched_ = std::chrono::steady_clock::now();
+            if (!result.error.empty()) LogDebug("local models: " + result.error);
+            // On failure too: a server that is down offers no models.
+            MergeLocalModels(remoteModels_.local, std::move(result.models));
+            RebuildModelChoice();
+            UpdateImageWarning();
+        });
+    });
 }
 
 void ChatFrame::FetchRemoteModelsAsync() {
@@ -3148,7 +3390,8 @@ void ChatFrame::OnModelContextMenu(wxContextMenuEvent&) {
     wxMenu menu;
     wxMenuItem* refresh = menu.Append(ID_MODEL_REFRESH,
                                       wxString::FromUTF8("Refresh model list…"));
-    if (Preferences::GetApiKey(Preferences::Provider::DeepSeek).IsEmpty()
+    if (Preferences::GetLocalServer().empty()
+        && Preferences::GetApiKey(Preferences::Provider::DeepSeek).IsEmpty()
         && Preferences::GetApiKey(Preferences::Provider::Mistral).IsEmpty())
         refresh->Enable(false);
     PopupMenu(&menu);
@@ -3271,11 +3514,18 @@ void ChatFrame::OnPlay(wxCommandEvent&) {
     }
 }
 void ChatFrame::OnSettings(wxCommandEvent&) {
-    SettingsDialog dlg(this);
+    // Open on the page of the model in use.
+    using Page = SettingsDialog::Page;
+    const Page page = currentModelIndex_ >= kLocalIndexBase     ? Page::Local
+                      : currentModelIndex_ >= kMistralIndexBase ? Page::Mistral
+                      : currentModelIndex_ >= kClaudeIndexBase  ? Page::Claude
+                                                                : Page::DeepSeek;
+    SettingsDialog dlg(this, page);
     dlg.ShowModal();
     // The API key may have been added/rotated/removed — refresh the model
     // catalog against the new credential (no-op if there is still no key).
     FetchRemoteModelsAsync();
+    FetchLocalModelsAsync();
 }
 
 void ChatFrame::OnCanvasLink(wxCommandEvent& e) {
@@ -4529,7 +4779,7 @@ void ChatFrame::StartTurn(Thread& t, const wxString& userText,
     t.failure.clear();
     t.turnModelIndex = ModelIndexFor(t);
     const ModelRoute route = RouteForIndex(t.turnModelIndex, remoteModels_);
-    const std::string modelId = route.model;
+    const std::string modelId = route.RecordId();
     RenderModelSwitchNotice(t, modelId);
     // Render the user prompt block (skipped for image-only messages).
     if (!userText.IsEmpty() && Shown(t)) {
@@ -4740,6 +4990,12 @@ void ChatFrame::EmitImageBlock(Thread& t, const std::string& hash, const std::st
     if (Shown(t)) canvas_->AddBlock(MakeImageBlock(hash, mime, name));
 }
 
+void ChatFrame::EmitImageBlocks(Thread& t, const nlohmann::json& images) {
+    for (const auto& img : images)
+        EmitImageBlock(t, StringField(img, "sha256"), StringField(img, "mime"),
+                       StringField(img, "name"));
+}
+
 std::unique_ptr<MdStream> ChatFrame::MakeMdStream(Thread& t) {
     return std::make_unique<MdStream>([this, &t](Block b) {
         if (Shown(t)) canvas_->AddBlock(std::move(b));
@@ -4781,12 +5037,13 @@ void ChatFrame::DoSendActualRequest(Thread& t) {
 
     ModelRoute route =
         CompletionRoute(ModelIndexFor(t), t.turnModelIndex, remoteModels_);
-    t.requestModel = route.model;
+    t.requestModel = route.RecordId();
 
     // Build an outbound copy of history with the thread's cwd appended to the
     // system prompt. Done per-request rather than baked into stored history
     // so it doesn't accumulate across turns.
     nlohmann::json messages = BuildModelView(t);
+    messages = SummariesAsUserTurns(messages);
     if (!messages.empty() && messages[0].is_object()
         && messages[0].value("role", std::string{}) == "system") {
         std::string base = messages[0].value("content", std::string{});
@@ -4853,10 +5110,11 @@ void ChatFrame::DoSendActualRequest(Thread& t) {
     // is served from DeepSeek's prefix cache, and compaction already counts
     // reasoning when sizing the window. Mistral wants it back as well, in
     // its own shape (MistralWireMessages below), so it stays on the message
-    // until then. Other routes get it erased, as before.
+    // until then. Local models get it too: their chat templates keep what a
+    // tool loop needs and drop the rest. Other routes get it erased.
     for (auto& m : messages) {
         if (m.is_object() && m.value("role", std::string{}) == "assistant") {
-            if (!route.needsApiKey) {
+            if (!route.needsApiKey && !route.local) {
                 m.erase("reasoning_content");
             } else if (route.provider == Preferences::Provider::DeepSeek) {
                 if (!m.contains("reasoning_content")
@@ -4871,8 +5129,10 @@ void ChatFrame::DoSendActualRequest(Thread& t) {
     // (its result follows it in the history), so the model only needs the
     // shape of the arguments to stay coherent, not the full payload. The
     // durable history is untouched — this only affects the outbound request.
+    // (LocalWireMessages below does this for local models, whose servers
+    // refuse arguments cut off in the middle.)
     for (auto& m : messages) {
-        if (!m.is_object() || m.value("role", std::string{}) != "assistant"
+        if (route.local || !m.is_object() || m.value("role", std::string{}) != "assistant"
             || !m.contains("tool_calls") || !m["tool_calls"].is_array()) {
             continue;
         }
@@ -4893,41 +5153,37 @@ void ChatFrame::DoSendActualRequest(Thread& t) {
         }
     }
 
-    // Convert stored image attachments into an ask_vision hint for the
-    // (text-only) chat model. The bytes live in the sidecar store; the model
-    // can't see them inline, so we point it at the blob path and ask it to
-    // use ask_vision. The `images` field is stripped from the wire message.
-    for (auto& m : messages) {
-        if (!m.is_object() || m.value("role", std::string{}) != "user"
-            || !m.contains("images") || !m["images"].is_array()) {
-            continue;
-        }
-        std::string note =
-            "\n\n[The user attached image(s). They are stored at these paths "
-            "and must be analyzed with the ask_vision tool:";
-        for (const auto& img : m["images"]) {
-            if (!img.is_object()) continue;
-            std::string hash = img.value("sha256", std::string{});
-            std::string mime = img.value("mime", "image/png");
-            std::string name = img.value("name", std::string{});
-            std::string path = ImageStore::PathFor(hash, mime);
-            if (path.empty()) continue;
-            note += "\n  - " + path;
-            if (!name.empty()) note += " (" + name + ")";
-        }
-        note += "\nUse ask_vision on each path to see them.]";
+    // The model gets the stored images themselves, or notes saying where they
+    // are. Either way a message's `images` stays off the wire.
+    t.imageInput = ImageInputFor(route, t.imageFallback);
+    t.sentImages = t.sentToolImages = false;
+    int imageTokens = 0;
+    if (IsInline(t.imageInput)) {
+        imageTokens = SelectInlineImages(messages, route.contextWindow);
+        t.sentImages = imageTokens > 0;
+        t.sentToolImages = std::ranges::any_of(messages, [](const nlohmann::json& m) {
+            return StringField(m, "role") == "tool" && m.contains("images")
+                   && !m["images"].empty();
+        });
+    } else {
+        ImagesAsNotes(messages, t.imageInput);
+    }
 
-        std::string content = m.value("content", std::string{});
-        m["content"] = content + note;
-        m.erase("images");
+    if (route.local) {
+        messages = LocalWireMessages(messages, kToolCallArgsMaxChars,
+                                     t.imageInput != ImageInput::InlineAfterTools);
+        if (route.url.empty() || route.model.empty()) {
+            HandleCompletion(t, "No local model server is set up. Add its address in "
+                                "Settings (gear icon), or pick another model.");
+            return;
+        }
     }
 
     // For paid providers, refuse to send if no key is configured. The user
     // gets a clear nudge instead of an opaque HTTP 401 from the upstream.
-    wxString apiKey;
+    const std::string apiKey = RouteApiKey(route);
     if (route.needsApiKey) {
-        apiKey = Preferences::GetApiKey(route.provider);
-        if (apiKey.IsEmpty()) {
+        if (apiKey.empty()) {
             // A failed turn like any other: the unsent message is rolled back.
             HandleCompletion(t,
                 "No API key configured for the selected model. "
@@ -4940,7 +5196,7 @@ void ChatFrame::DoSendActualRequest(Thread& t) {
     // fits the model context. The API reserves max_tokens against the window
     // even when the completion doesn't use it. Use chars/3 (real ratio is
     // ~3.3); the overflow trigger + provider-400 recovery are the backstops.
-    int promptTokens = EstimatePromptTokens(messages);
+    int promptTokens = EstimatePromptTokens(messages) + imageTokens;
     int maxTokens = route.maxTokens;
     if (route.provider == Preferences::Provider::DeepSeek && route.needsApiKey
         && Preferences::GetReasoningEffort() == "max") {
@@ -4963,7 +5219,7 @@ void ChatFrame::DoSendActualRequest(Thread& t) {
     req["max_tokens"] = maxTokens;
     req["messages"] = std::move(messages);
     req["tools"] = GetToolDefinitions(Preferences::GetEnableGritHistory(),
-                                      /*subagent=*/!t.parent.empty());
+                                      /*subagent=*/!t.parent.empty(), t.imageInput);
     // DeepSeek thinking effort ("high" is the API default; "max" is opt-in
     // from Settings).
     if (route.provider == Preferences::Provider::DeepSeek && route.needsApiKey) {
@@ -5004,15 +5260,8 @@ void ChatFrame::DoSendActualRequest(Thread& t) {
     spec.body = std::move(body);
     spec.bodyContentType = "application/json";
     spec.headers.push_back({"Accept", "text/event-stream"});
-    if (route.needsApiKey) {
-        spec.headers.push_back({"Authorization",
-                                "Bearer " + std::string(apiKey.utf8_string())});
-    }
-    // Without an idle watchdog a half-closed SSE stream (server FIN with no
-    // [DONE]) would leave the request hanging forever. 60 s is generous enough
-    // to ride out a slow first token but tight enough to surface a stuck
-    // connection in a recoverable amount of time.
-    spec.idleTimeoutSeconds = 60;
+    if (!apiKey.empty()) spec.headers.push_back({"Authorization", "Bearer " + apiKey});
+    spec.idleTimeoutSeconds = RouteIdleTimeout(route);
 
     ++t.gen;
     t.request = StreamingWebRequest(
@@ -5155,7 +5404,10 @@ void ChatFrame::OnStreamDone(Thread& t, WebResponse resp) {
     if (!resp.ok) {
         // Layer 3: context-overflow recovery. Force one compaction and
         // retry; if it overflows again, fall through to the error path.
-        if (resp.status == 400 && !t.overflowRetried) {
+        const ModelRoute route =
+            CompletionRoute(ModelIndexFor(t), t.turnModelIndex, remoteModels_);
+        // Local servers don't agree on the status for it.
+        if ((resp.status == 400 || (route.local && resp.status > 400)) && !t.overflowRetried) {
             std::string errBody =
                 ExtractErrorBody(t).ToStdString(wxConvUTF8);
             // Mistral's "prompt too long" is error code 3059.
@@ -5170,19 +5422,44 @@ void ChatFrame::OnStreamDone(Thread& t, WebResponse resp) {
             }
         }
 
+        // A server that takes no images in tool results, or none at all after
+        // all: send them another way. Refused either way, it wasn't them.
+        const bool refused = !resp.networkError
+                             && (resp.status == 400 || resp.status == 413 || resp.status == 415
+                                 || resp.status == 422 || resp.status == 500);
+        if (refused && t.sentToolImages && t.imageInput == ImageInput::Inline) {
+            t.imageFallback = ImageInput::InlineAfterTools;
+            DoSendActualRequest(t);
+            return;
+        }
+        if (refused && t.sentImages && IsInline(t.imageInput)) {
+            t.imageFallback = ImageInput::AskVision;
+            RenderErrorBlock(t, "The local server refused the images in this conversation. "
+                                "The model will look at them one at a time instead.");
+            DoSendActualRequest(t);
+            return;
+        }
+        if (refused) t.imageFallback = ImageInput::Inline;
+
         // No-key free model that stopped responding: the transport failed
         // (timeout, reset, closed mid-stream, unreachable, …). Show a friendly
         // explanation + a link to Settings instead of a raw curl error, so it
         // doesn't read as a gritcode failure.
-        ModelRoute route =
-            CompletionRoute(ModelIndexFor(t), t.turnModelIndex, remoteModels_);
-        if (!route.needsApiKey && resp.networkError) {
+        if (!route.needsApiKey && !route.local && resp.networkError) {
             HandleCompletion(t, wxString(), /*freeModelStall=*/true);
             return;
         }
 
         wxString detail;
-        if (resp.status > 0) {
+        if (route.local && resp.networkError) {
+            detail = wxString::FromUTF8(
+                (resp.status == 0 ? "Can't reach the local model server at "
+                                  : "The local model server stopped answering: ")
+                + Preferences::GetLocalServer() + " (" + resp.error + "). Check that it is "
+                "running, or change its address in Settings (gear icon).");
+        } else if (resp.status > 0 && !resp.networkError) {
+            // Not for a transport error: a stream that broke off had an HTTP
+            // 200 before it did.
             detail = FormatU8("Error: HTTP {}", resp.status);
         } else {
             detail = "Error: " + wxString::FromUTF8(resp.error);
@@ -5373,8 +5650,15 @@ void ChatFrame::HandleCompletion(Thread& t, const wxString& errorIfFailed,
     // detaching (detach makes destructor cleanup impossible).
     if (t.toolWorker.joinable()) t.toolWorker.join();
     bool enableGrit = Preferences::GetEnableGritHistory();
-    const VisionRoute vision{.provider = VisionProviderFor(t.requestModel),
-                             .mistralEu = Preferences::GetMistralEuEndpoint()};
+    VisionRoute vision{.provider = VisionProviderFor(t.requestModel),
+                       .mistralEu = Preferences::GetMistralEuEndpoint()};
+    if (vision.provider == VisionProvider::Local) {
+        vision.localServer = Preferences::GetLocalServer();
+        vision.localModel = LocalIdFromRecord(t.requestModel);
+        const auto m = std::ranges::find(remoteModels_.local, vision.localModel, &LocalModel::id);
+        vision.localTextOnly =
+            m != remoteModels_.local.end() && m->vision == LocalModel::Vision::No;
+    }
     // History search leaves out this thread (it's in context), unless
     // compaction summarised part of it away: then its old turns are worth
     // finding again.
@@ -5383,29 +5667,35 @@ void ChatFrame::HandleCompletion(Thread& t, const wxString& errorIfFailed,
     });
     ++t.gen;
     t.toolWorker = std::thread([this, jobs, token, cwd = t.cwd, enableGrit, vision,
+                                showImages = IsInline(t.imageInput),
                                 searchExclude = compacted ? std::string() : t.id,
                                 id = t.id, gen = t.gen]() {
         std::vector<ToolBatchEntry> results;
         results.reserve(jobs->size());
         for (auto& job : *jobs) {
             std::string r;
+            nlohmann::json images = nlohmann::json::array();
             if (token->cancelled.load()) {
                 r = "[cancelled]";
             } else if (!job.parseError.empty()) {
                 r = std::move(job.parseError);
             } else {
                 r = DispatchTool(job.name, job.argsParsed, token.get(),
-                                 &memory_, cwd, enableGrit, searchExclude, vision);
+                                 &memory_, cwd, enableGrit, searchExclude, vision,
+                                 showImages ? &images : nullptr);
             }
             results.push_back({std::move(job.id), std::move(job.name),
-                               std::move(job.argsJson), std::move(r)});
+                               std::move(job.argsJson), std::move(r),
+                               std::move(images)});
         }
         CallAfter([this, id, gen, results = std::move(results)]() mutable {
             Thread* t = Find(id, gen);
             if (!t) return;
             for (auto& r : results) {
                 auto e = std::ranges::find(t->toolBatch, r.id, &ToolBatchEntry::id);
-                if (e != t->toolBatch.end()) e->result = std::move(r.result);
+                if (e == t->toolBatch.end()) continue;
+                e->result = std::move(r.result);
+                e->images = std::move(r.images);
             }
             t->toolWorkerRunning = false;
             OnToolBatchDone(*t);
@@ -5440,6 +5730,10 @@ void ChatFrame::OnToolBatchDone(Thread& t) {
             {"name", r.name},
             {"content", std::move(r.result)},
         });
+        if (!r.images.empty()) {
+            EmitImageBlocks(t, r.images);
+            t.history.back()["images"] = std::move(r.images);
+        }
     }
     t.toolBatch.clear();
 
@@ -5642,7 +5936,7 @@ Block ChatFrame::FreeModelStallNotice() {
     wxString text =
         "The free model stopped responding. Free models can lose their "
         "connection from time to time. For a reliable experience, add a "
-        "DeepSeek or Mistral API key, or just retry. ";
+        "DeepSeek or Mistral API key or a local model, or just retry. ";
     wxString linkText = "Open Settings";
 
     Block b;
@@ -5899,7 +6193,10 @@ bool ChatFrame::MaybeCompactThenSend(Thread& t) {
     // conversation stays verbatim; everything before it is the head we
     // summarize. This replaces the old "keep 2 user turns" rule (which was
     // unbounded) with OpenCode's bounded preserveRecentBudget.
-    int splitIdx = SelectTailSplit(t);
+    ModelRoute route =
+        CompletionRoute(ModelIndexFor(t), t.turnModelIndex, remoteModels_);
+    int usable = route.contextWindow - kBufferTokens;
+    int splitIdx = SelectTailSplit(t, std::min(3 * kTailBudgetTokens, usable));
     // Nothing older than the protected tail to summarize.
     if (splitIdx <= 1) return false;
 
@@ -5908,17 +6205,17 @@ bool ChatFrame::MaybeCompactThenSend(Thread& t) {
     // ~contextWindow (≈980K for DeepSeek) instead of the old 150K head budget,
     // so compaction fires ~7x less often.
     nlohmann::json view = BuildModelView(t);
-    int viewTokens = EstimatePromptTokens(view);
-    ModelRoute route =
-        CompletionRoute(ModelIndexFor(t), t.turnModelIndex, remoteModels_);
-    int usable = route.contextWindow - kBufferTokens;
+    int viewTokens = 0;
+    if (IsInline(ImageInputFor(route, t.imageFallback)))
+        viewTokens = SelectInlineImages(view, route.contextWindow);
+    viewTokens += EstimatePromptTokens(view);
     if (viewTokens < usable) return false;
 
     RunSummaryThenSend(t, splitIdx);
     return true;
 }
 
-int ChatFrame::SelectTailSplit(const Thread& t) {
+int ChatFrame::SelectTailSplit(const Thread& t, int maxTokens) {
     int histSize = (int)t.history.size();
     int tailTokens = 0;
     int splitIdx = histSize;
@@ -5935,6 +6232,16 @@ int ChatFrame::SelectTailSplit(const Thread& t) {
         if (tailTokens > 0 && tailTokens + t > kTailBudgetTokens) break;
         tailTokens += t;
         splitIdx = i;
+    }
+    // The budget can run out among a message's tool results. They only make
+    // sense with the calls they answer (APIs refuse them alone), so take in
+    // the rest, or if that is too much leave them all to the summary.
+    auto isTool = [&](int i) { return StringField(t.history[i], "role") == "tool"; };
+    if (splitIdx < histSize && isTool(splitIdx)) {
+        int start = splitIdx;
+        while (start > 0 && isTool(start)) tailTokens += EstimateMessageTokens(t.history[--start]);
+        if (tailTokens <= maxTokens) return start;
+        while (splitIdx < histSize && isTool(splitIdx)) ++splitIdx;
     }
     return splitIdx;
 }
@@ -5997,6 +6304,7 @@ void ChatFrame::RunSummaryThenSend(Thread& t, int splitIdx) {
             const auto& c = m["content"].get_ref<const std::string&>();
             if (!c.empty()) { headText += c; headText += '\n'; }
         }
+        headText += ImageLines(m);
         if (m.contains("tool_calls") && m["tool_calls"].is_array()) {
             for (const auto& tc : m["tool_calls"]) {
                 if (!tc.is_object() || !tc.contains("function")) continue;
@@ -6018,7 +6326,14 @@ void ChatFrame::RunSummaryThenSend(Thread& t, int splitIdx) {
     // overflow. Budget = context window − response budget − prompt overhead.
     ModelRoute route =
         CompletionRoute(ModelIndexFor(t), t.turnModelIndex, remoteModels_);
-    size_t maxChars = (size_t)(route.contextWindow - 6000) * 4;
+    // A local model may think first, and its window may be small: a larger
+    // budget, but no more than a quarter of the window, and a careful estimate
+    // of what fits beside it.
+    const int summaryTokens = route.local ? std::min(2 * kSummaryMaxTokens, route.contextWindow / 4)
+                                          : kSummaryMaxTokens;
+    size_t maxChars = route.local
+                          ? (size_t)(route.contextWindow - summaryTokens - 3000) * 3
+                          : (size_t)(route.contextWindow - 6000) * 4;
     if (maxChars < 40000) maxChars = 40000;
     if (headText.size() > maxChars) {
         size_t drop = headText.size() - maxChars;
@@ -6036,6 +6351,7 @@ void ChatFrame::RunSummaryThenSend(Thread& t, int splitIdx) {
         "  - Results of commands run (build pass/fail, test outcomes, error messages).\n"
         "  - Open questions, blockers, and what should happen next.\n"
         "  - Any user preferences, constraints, or corrections given.\n"
+        "  - Paths of images that may need another look, and what they showed.\n"
         "If a previous summary is provided, UPDATE and EXTEND it with the new "
         "content rather than summarizing from scratch; preserve details already "
         "in the previous summary. Write a compact past-tense narrative. Do not "
@@ -6058,7 +6374,7 @@ void ChatFrame::RunSummaryThenSend(Thread& t, int splitIdx) {
     nlohmann::json req;
     req["model"] = route.model;
     req["stream"] = true;
-    req["max_tokens"] = kSummaryMaxTokens;
+    req["max_tokens"] = summaryTokens;
     if (route.needsApiKey && route.provider == Preferences::Provider::DeepSeek) {
         // Summarization is a mechanical task; keep the budget for the output
         // rather than letting the reasoning model think the tokens away.
@@ -6069,10 +6385,9 @@ void ChatFrame::RunSummaryThenSend(Thread& t, int splitIdx) {
         {{"role", "user"},   {"content", summaryUser}},
     });
 
-    wxString apiKey;
+    const std::string apiKey = RouteApiKey(route);
     if (route.needsApiKey) {
-        apiKey = Preferences::GetApiKey(route.provider);
-        if (apiKey.IsEmpty()) {
+        if (apiKey.empty()) {
             // No key for the summary — fall back to dropping the head
             // without a summary, then send the actual request. The user
             // already saw the compaction notice; ApplyCompaction will add
@@ -6104,11 +6419,8 @@ void ChatFrame::RunSummaryThenSend(Thread& t, int splitIdx) {
     spec.body = std::move(body);
     spec.bodyContentType = "application/json";
     spec.headers.push_back({"Accept", "text/event-stream"});
-    if (route.needsApiKey) {
-        spec.headers.push_back({"Authorization",
-                                "Bearer " + std::string(apiKey.utf8_string())});
-    }
-    spec.idleTimeoutSeconds = 60;
+    if (!apiKey.empty()) spec.headers.push_back({"Authorization", "Bearer " + apiKey});
+    spec.idleTimeoutSeconds = RouteIdleTimeout(route);
 
     ++t.gen;
     t.request = StreamingWebRequest(
