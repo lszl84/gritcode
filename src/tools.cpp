@@ -105,13 +105,25 @@ std::string ResolvePath(const std::string& path, const std::string& cwd) {
 
 // ---------------- file/shell tools ----------------
 
-std::string ToolReadFile(const nlohmann::json& args, const std::string& cwd) {
+// `imageHint` tells the model what to do with an image instead.
+std::string ToolReadFile(const nlohmann::json& args, const std::string& cwd,
+                         const char* imageHint) {
     std::string path = GetStringArg(args, "path");
     if (path.empty()) return "Error: missing 'path' argument";
     path = ResolvePath(path, cwd);
 
-    std::ifstream f(path);
+    std::ifstream f(path, std::ios::binary);
     if (!f) return "Error: cannot open " + path;
+
+    // As text a binary file is noise that fills the context.
+    std::string head(8192, '\0');
+    f.read(head.data(), (std::streamsize)head.size());
+    head.resize((size_t)f.gcount());
+    if (!SniffImageMime(head).empty()) return "Error: " + path + " is an image. " + imageHint;
+    if (head.find('\0') != std::string::npos)
+        return "Error: " + path + " is a binary file, not text.";
+    f.close();
+    f.open(path);  // from the start, as text
 
     std::ostringstream out;
     std::string line;
@@ -1402,7 +1414,11 @@ std::string DispatchTool(const std::string& name, const nlohmann::json& args,
                          nlohmann::json* images) {
     if (token && token->cancelled.load()) return "[cancelled]";
     try {
-        if (name == "read_file")     return CapOutput(ToolReadFile(args, currentCwd));
+        if (name == "read_file")
+            return CapOutput(ToolReadFile(args, currentCwd,
+                images ? "Use view_image to see it."
+                : vision.localTextOnly ? "This model can't see images; it takes only text."
+                                       : "Use ask_vision to see it."));
         if (name == "write_file")    return CapOutput(ToolWriteFile(args, currentCwd));
         if (name == "edit_file")     return CapOutput(ToolEditFile(args, currentCwd));
         if (name == "bash")          return CapOutput(ToolBash(args, token, currentCwd));

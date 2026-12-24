@@ -155,6 +155,10 @@ try:
     check(shown(sent[-1]) == [sent_as(a), sent_as(b)], "earlier images stay")
     check(sum("image" in str(x.get("type")).lower() for x in g.blocks()) == 2,
           "the chat shows both")
+    with open(os.path.join(P, "data.bin"), "wb") as f:
+        f.write(b"\x7fELF\0\1\2" * 9000)
+    with open(os.path.join(P, "text.txt"), "w", encoding="utf-8") as f:
+        f.write("caf\u00e9\nend\n")
     with open(os.path.join(P, "fake.png"), "w") as f:
         f.write("not an image")
     with open(b, "rb") as f, open(os.path.join(P, "cut.png"), "wb") as out:
@@ -163,6 +167,12 @@ try:
     results = [text_of(m) for m in sent[-1]["messages"][-3:]]
     check(all(r.startswith("Error: ") for r in results) and len(shown(sent[-1])) == 2,
           f"files that are no images get an error ({results})")
+    sent = turn(g, tools(["read_file", {"path": "a.png"}], ["read_file", {"path": "data.bin"}],
+                         ["read_file", {"path": "text.txt"}]))
+    results = [text_of(m) for m in sent[-1]["messages"][-3:]]
+    check("view_image" in results[0] and "binary" in results[1] and max(map(len, results)) < 300,
+          f"read_file doesn't return binary data ({results[:2]})")
+    check(results[2] == "1\tcaf\u00e9\n2\tend\n", "and still reads text")
     png("big.png", 3000, 1500)
     sent = turn(g, view("big.png"))
     check(size_of(shown(sent[-1])[-1]) == (2048, 1024), "a large one is scaled down")
@@ -243,6 +253,8 @@ try:
     sent = turn(g, "what is this?")
     check(not shown(sent[-1]) and "can't see" in text_of(sent[-1]["messages"][-1])
           and offered(sent[-1]) == set(), "it is told so, and has no image tool")
+    sent = turn(g, tools(["read_file", {"path": "a.png"}]))
+    check("can't see images" in text_of(sent[-1]["messages"][-1]), "read_file tells it as well")
     check(g.status()["imageWarning"] == "", "the warning goes when it is sent")
     pick(g, "sees")
     check(shown(turn(g, "and you?")[-1]) == [sent_as(a)], "a model with vision then sees it")
@@ -255,6 +267,8 @@ try:
               and offered(sent[-1]) == {"ask_vision"}
               and not any("images" in m for m in sent[-1]["messages"]),
               f"{label} keeps ask_vision")
+        sent = turn(g, tools(["read_file", {"path": "a.png"}]))
+        check("Use ask_vision" in text_of(sent[-1]["messages"][-1]), "and read_file points to it")
     check(all("/local/" in p for p, b in zip(Handler.paths, Handler.bodies) if shown(b)),
           "no image went anywhere but the local server")
 finally:

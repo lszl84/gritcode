@@ -1,6 +1,7 @@
 #pragma once
 #include <nlohmann/json.hpp>
 #include <string>
+#include <string_view>
 
 // Images in a conversation, as its model gets them. A message in a thread
 // lists its images in `images` ({sha256, mime, name}, see ImageStore): what
@@ -31,6 +32,10 @@ void ImagesAsNotes(nlohmann::json& messages, ImageInput input);
 
 // The image as an image_url content part, or null when it is gone.
 nlohmann::json ImagePart(const nlohmann::json& image);
+
+// "image/png" and so on from a file's first bytes; empty when it is no png,
+// jpg, gif or webp image.
+std::string SniffImageMime(std::string_view bytes);
 
 // The view_image tool: stores the image file and adds it to `images`. Returns
 // the result's text, "Error: ..." for a file that is no usable image.

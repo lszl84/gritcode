@@ -46,14 +46,6 @@ std::string ReadFile(const std::string& path) {
     return ss.str();
 }
 
-std::string SniffMime(std::string_view b) {
-    if (b.starts_with("\x89PNG\r\n\x1a\n")) return "image/png";
-    if (b.starts_with("\xff\xd8\xff")) return "image/jpeg";
-    if (b.starts_with("GIF87a") || b.starts_with("GIF89a")) return "image/gif";
-    if (b.starts_with("RIFF") && b.substr(0, 12).ends_with("WEBP")) return "image/webp";
-    return {};
-}
-
 std::string Base64(const std::string& data) {
     static constexpr char tbl[] =
         "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -163,6 +155,14 @@ void AddText(json& m, const std::string& text) {
 }
 
 }  // namespace
+
+std::string SniffImageMime(std::string_view b) {
+    if (b.starts_with("\x89PNG\r\n\x1a\n")) return "image/png";
+    if (b.starts_with("\xff\xd8\xff")) return "image/jpeg";
+    if (b.starts_with("GIF87a") || b.starts_with("GIF89a")) return "image/gif";
+    if (b.starts_with("RIFF") && b.substr(0, 12).ends_with("WEBP")) return "image/webp";
+    return {};
+}
 
 int SelectInlineImages(json& messages, int contextWindow) {
     struct Ref {
@@ -285,7 +285,7 @@ std::string ViewImage(const std::string& path, json& images) {
     if (fs::file_size(path, ec) > kMaxFileBytes)
         return "Error: image too large (max 32 MiB): " + path;
     const std::string bytes = ReadFile(path);
-    const std::string mime = SniffMime(bytes);
+    const std::string mime = SniffImageMime(bytes);
     if (mime.empty()) return "Error: not a png, jpg, gif or webp image: " + path;
     const std::string hash = ImageStore::Save(bytes, mime);
     if (hash.empty()) return "Error: couldn't store a copy of " + path;
