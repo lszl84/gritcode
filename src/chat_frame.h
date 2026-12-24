@@ -48,9 +48,13 @@ struct RemoteModels {
     std::vector<LocalModel> local;
 };
 
+class wxTaskBarIcon;
+
 class ChatFrame : public wxFrame {
 public:
-    ChatFrame();
+    // Opens the last active thread, or a new one in `newThreadCwd` if that is
+    // given and exists.
+    explicit ChatFrame(const std::string& newThreadCwd = {});
     ~ChatFrame() override;
 
     // Handle files dropped onto the window (adds supported images).
@@ -388,6 +392,9 @@ private:
     // happen on a background thread; mutations bounce back to the GUI thread
     // via CallAfter, reads block via std::promise resolved from the GUI side.
     MCPServer mcp_;
+#ifdef __WXOSX__
+    std::unique_ptr<wxTaskBarIcon> dockMenu_;
+#endif
 
     // Build the JSON snapshot the MCP getConversation method returns. Must be
     // called on the GUI thread.

@@ -260,11 +260,12 @@ set(SRCS
     src/thread_list.cpp
 )
 
-# macOS-only native styling (Objective-C++); see src/mac_style.h.
+# macOS-only Objective-C++: native styling; see src/mac_style.h, and
+# opening another instance, see src/mac_instance.h.
 if(APPLE)
     enable_language(OBJCXX)
-    list(APPEND SRCS src/mac_style.mm)
-    set_source_files_properties(src/mac_style.mm
+    list(APPEND SRCS src/mac_style.mm src/mac_instance.mm)
+    set_source_files_properties(src/mac_style.mm src/mac_instance.mm
         PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
 endif()
 

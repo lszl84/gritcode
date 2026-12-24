@@ -64,6 +64,10 @@ open ./build/gritcode.app
 
 On other Linux distributions, install the equivalent development packages for wxWidgets 3.2 or later (GTK 3), GTK 3, libcurl, SQLite and libsecret. On macOS, wxWidgets is built statically from source, so the `.app` has no Homebrew dependencies.
 
+## Several windows
+
+Start Gritcode again to get another window. On macOS use **File → New Window** (⌘N), or right-click the Dock icon and pick **New Window**: it opens on a new thread in the same folder. Each window is a separate instance, so closing one leaves the others running.
+
 ## API keys
 
 Click the ⚙ gear button in the bottom toolbar to open Settings, then paste your DeepSeek API key ([get one here](https://platform.deepseek.com/)) or your Mistral API key ([get one here](https://console.mistral.ai/api-keys)). Keys are stored in the OS keyring: the macOS Keychain or the Linux Secret Service. Kilo Free needs no key.

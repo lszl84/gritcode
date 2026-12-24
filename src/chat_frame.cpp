@@ -14,7 +14,9 @@
 #include "debug_window.h"
 #include "syntax.h"
 #ifdef __WXOSX__
+#include "mac_instance.h"
 #include "mac_style.h"
+#include <wx/taskbar.h>
 #endif
 #include <wx/clipbrd.h>
 #include <wx/dataobj.h>
@@ -1269,7 +1271,7 @@ constexpr int kDefaultWidth = 640;
 constexpr int kDefaultWidth = 600;
 #endif
 
-ChatFrame::ChatFrame()
+ChatFrame::ChatFrame(const std::string& newThreadCwd)
     : wxFrame(nullptr, wxID_ANY, "gritcode",
               wxDefaultPosition, wxSize(kDefaultWidth, 850)) {
     PERF_SCOPE("ChatFrame::ctor");
@@ -1644,6 +1646,7 @@ ChatFrame::ChatFrame()
     // Open the FTS5 memory index. Failure (e.g. read-only home) is silent;
     // grit_history_search returns "Memory index unavailable" in that case.
     { PERF_SCOPE("MemoryDB::Open"); memory_.Open(MemoryDB::DefaultPath()); }
+    const bool freshThread = !newThreadCwd.empty() && wxDirExists(wxString::FromUTF8(newThreadCwd));
     { PERF_SCOPE("RestoreLastSession");
     // Open the last active thread. An index written by 0.5.x only names the
     // folder, whose first thread is used; with no index at all, the most
@@ -1657,6 +1660,10 @@ ChatFrame::ChatFrame()
     }
     if (cwd.empty()) cwd = DefaultCwd();
     if (id.empty()) id = SessionStore::IdForCwd(cwd);
+    if (freshThread) {
+        cwd = newThreadCwd;
+        id = SessionStore::NewThreadId();
+    }
     OpenThread(id, cwd);
     activeCwd_ = Active().cwd;
     } // RestoreLastSession
@@ -1669,6 +1676,15 @@ ChatFrame::ChatFrame()
         if (destroying_.load()) return;
         SetupFsWatcher();
     });
+    if (freshThread) {
+        CallAfter([this, id = Active().id] {  // as NewThread does
+            Thread* t = Find(id);
+            if (destroying_.load() || !t) return;
+            if (store_.LoadBrief(t->cwd).empty() && WriteProjectBrief(t->cwd)
+                && &Active() == t)
+                AddBriefNotice(*t);
+        });
+    }
 
     // Large sessions show a centered placeholder first and render the canvas
     // after that placeholder has actually painted (the canvas invokes the
@@ -2132,6 +2148,14 @@ ChatFrame::ChatFrame()
 #ifdef __WXOSX__
     // Tahoe look: native styling only, the layout above stays shared.
     ApplyMacStyle({this, canvas_, sendBtn_, importPanel_});
+
+    auto* fileMenu = new wxMenu;
+    fileMenu->Append(wxID_NEW, "New Window\tCtrl+N");  // Cmd-N
+    auto* menuBar = new wxMenuBar;
+    menuBar->Append(fileMenu, "&File");
+    SetMenuBar(menuBar);
+    Bind(wxEVT_MENU, [this](wxCommandEvent&) { LaunchNewInstance(activeCwd_); }, wxID_NEW);
+    dockMenu_ = MakeDockMenu([this] { LaunchNewInstance(activeCwd_); });
 #endif
 
     // Discover the providers' current model ids (e.g. a newly shipped flash)
@@ -2424,7 +2448,13 @@ void ChatFrame::OnClose(wxCloseEvent& evt) {
             evt.Veto();
             return;
         }
-        Persist(Active());
+        // An added thread that was never used leaves nothing behind.
+        const Thread& t = Active();
+        if (t.id == SessionStore::IdForCwd(t.cwd)
+            || std::ranges::any_of(t.history, IsUserTurn)) {
+            store_.SetLastActive(t.cwd, t.id);
+            Persist(Active());
+        }
         evt.Skip();
     }
 }
