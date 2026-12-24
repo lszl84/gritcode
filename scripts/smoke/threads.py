@@ -31,7 +31,7 @@ LIVE = "--live" in sys.argv
 ARGS = [a for a in sys.argv[1:] if a != "--live"]
 BIN = os.path.abspath(ARGS[0] if ARGS else "build/gritcode")
 MODEL_ENV = [] if LIVE else [f"GRIT_FREE_MODEL_URL={serve()}"]
-DATA = tempfile.mkdtemp(prefix="grit-threads-")
+DATA = os.path.realpath(tempfile.mkdtemp(prefix="grit-threads-"))  # as pwd prints it
 PORT = int(os.environ.get("GRIT_MCP_PORT") or random.randint(18800, 18899))
 INDEX = os.path.join(DATA, "gritcode", "sessions.json")
 SESSIONS = os.path.join(DATA, "gritcode", "sessions")

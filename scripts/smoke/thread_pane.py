@@ -31,7 +31,9 @@ LAUNCHER = os.path.expanduser("~/.local/share/grit-dev/run-hidden.sh")
 BIN = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else "build/gritcode")
 DATA = tempfile.mkdtemp(prefix="grit-pane-")
 PORT = int(os.environ.get("GRIT_MCP_PORT") or random.randint(18800, 18899))
-CONF = os.path.join(DATA, "home", ".gritcode", "gritcode.conf")
+CONF = os.path.join(DATA, "home", *(
+    ["Library", "Application Support", "gritcode", "gritcode Preferences"]
+    if sys.platform == "darwin" else [".gritcode", "gritcode.conf"]))
 failures = 0
 
 
