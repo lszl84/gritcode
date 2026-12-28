@@ -142,6 +142,9 @@ constexpr int kPruneMinFreedTokens   = 20'000;
 // Tool-output pruning protects outputs from the most recent kPruneFreshTurns
 // user turns (OpenCode's prune keeps the last 2 turns verbatim).
 constexpr int kPruneFreshTurns       = 2;
+// How often in a row the model is asked to redo a step that came back empty
+// or as an invalid tool call before the turn ends.
+constexpr int kMaxStepRetries        = 3;
 
 int EstimateMessageTokens(const nlohmann::json& m) {
     if (!m.is_object()) return 0;
@@ -365,12 +368,10 @@ const std::vector<MistralModel>& MistralModels(const RemoteModels& remoteModels)
                                         : remoteModels.mistral;
 }
 
-// The context window to use for a local model: what its server reports, or
-// an assumed one, within the limit set in Settings.
+// The context window to use for a local model: all of what its server
+// reports, or an assumed one.
 int LocalWindow(const LocalModel& m) {
-    const int limit = Preferences::GetLocalContextLimit();
-    if (m.contextWindow <= 0) return limit > 0 ? limit : kLocalDefaultContext;
-    return limit > 0 ? std::min(limit, m.contextWindow) : m.contextWindow;
+    return m.contextWindow > 0 ? m.contextWindow : kLocalDefaultContext;
 }
 
 // The free model's endpoint. GRIT_FREE_MODEL_URL overrides it: a test/dev
@@ -551,6 +552,10 @@ std::string StringField(const nlohmann::json& m, const char* key) {
     return it->get<std::string>();
 }
 
+bool IsUserMessage(const nlohmann::json& m) {
+    return StringField(m, "role") == "user";
+}
+
 // Request messages with each compaction summary (stored as an assistant
 // message) moved into the user turn after it, or made a user turn of its own.
 // After a compaction in the middle of a tool loop an assistant message
@@ -562,7 +567,8 @@ std::string StringField(const nlohmann::json& m, const char* key) {
 nlohmann::json SummariesAsUserTurns(const nlohmann::json& messages) {
     nlohmann::json out = nlohmann::json::array();
     std::string summary;
-    for (const auto& m : messages) {
+    for (size_t i = 0; i < messages.size(); ++i) {
+        const auto& m = messages[i];
         if (m.is_object() && m.value("isSummary", false)) {
             if (!summary.empty()) summary += "\n\n";
             summary += StringField(m, "content");
@@ -572,6 +578,11 @@ nlohmann::json SummariesAsUserTurns(const nlohmann::json& messages) {
         const std::string role = StringField(m, "role");
         if (!summary.empty() && role != "system") {
             if (role == "tool") continue;
+            // Of several user messages in a row only the last is sent.
+            if (role == "user" && i + 1 < messages.size() && IsUserMessage(messages[i + 1])) {
+                out.push_back(std::move(next));
+                continue;
+            }
             if (role == "user")
                 next["content"] = summary + "\n\n" + StringField(m, "content");
             else
@@ -632,7 +643,40 @@ wxString ModelLabelForId(const std::string& id) {
 
 bool IsUserTurn(const nlohmann::json& m) {
     return m.is_object() && StringField(m, "role") == "user"
-           && !m.value("isSummary", false);
+           && !m.value("isSummary", false) && !m.value("nudge", false);
+}
+
+// What the user sees in place of a "nudge": the message gritcode sends on its
+// own to have a failed step redone (ChatFrame::RetryFailedStep).
+constexpr const char* kNudgeNotice =
+    "The model's last step was empty or an invalid tool call, so gritcode asked it to try again.";
+
+// Marks the outputs in h[0, end) that are too old to send in full. A mark
+// stays, so an output keeps the form it was sent in and servers can reuse
+// what they have read of the conversation. Does nothing unless that frees
+// minFreedChars; with onlyNew, outputs marked before don't count towards it.
+bool MarkStaleToolOutputs(std::vector<nlohmann::json>& h, size_t end, int minFreedChars,
+                          bool onlyNew) {
+    std::vector<size_t> stale;
+    int turn = 0;        // user turns after this message
+    int toolTokens = 0;  // tokens of the tool outputs after it
+    int freedChars = 0;
+    for (size_t i = std::min(end, h.size()); i-- > 0;) {
+        const auto& m = h[i];
+        if (!m.is_object() || m.value("compacted", false)) continue;
+        if (IsUserTurn(m)) ++turn;
+        if (StringField(m, "role") != "tool") continue;
+        const bool fresh = turn < kPruneFreshTurns || toolTokens < kPruneProtectTokens;
+        toolTokens += EstimateMessageTokens(m);
+        const int extra = (int)StringField(m, "content").size() - kToolOutputMaxChars;
+        if (fresh || extra <= 0) continue;
+        const bool marked = m.value("pruned", false);
+        if (!marked || !onlyNew) freedChars += extra;
+        if (!marked) stale.push_back(i);
+    }
+    if (stale.empty() || freedChars < minFreedChars) return false;
+    for (size_t i : stale) h[i]["pruned"] = true;
+    return true;
 }
 
 // Replays user turns in order and says when one went to a different model
@@ -790,6 +834,7 @@ std::string HandoverTranscript(const std::vector<nlohmann::json>& h,
         const std::string model = StringField(m, "model");
         if (role == "system") continue;
         if (skipClaude && IsClaudeModelId(model)) continue;
+        if (m.value("nudge", false)) continue;
         if (m.value("isSummary", false)) {
             out += "--- summary of earlier conversation ---\n"
                    + StringField(m, "content") + "\n\n";
@@ -1349,12 +1394,15 @@ ChatFrame::ChatFrame(const std::string& newThreadCwd)
     modelLabel_ = new wxStaticText(panel, wxID_ANY, "Model:");
     modelChoice_ = new wxChoice(panel, ID_MODEL);
     modelChoice_->SetMinSize(FromDIP(wxSize(150, -1)));
+    Preferences::MigrateLocalModelWindow();
     currentModelIndex_ = Preferences::GetLastModelIndex();
     if (currentModelIndex_ >= kLocalIndexBase) {
         // The local model picked last starts the list, so it stays selected
         // whether or not its server is up yet.
-        remoteModels_.local.push_back({.id = Preferences::GetLocalModelId(),
-                                       .contextWindow = Preferences::GetLocalModelWindow(),
+        const std::string id = Preferences::GetLocalModelId();
+        remoteModels_.local.push_back({.id = id,
+                                       .contextWindow = Preferences::GetLocalModelWindow(
+                                           Preferences::GetLocalServer(), id),
                                        .listed = false});
         currentModelIndex_ = kLocalIndexBase;
         Preferences::SetLastModelIndex(currentModelIndex_);  // its place in the new list
@@ -2854,7 +2902,7 @@ ChatFrame::Thread& ChatFrame::OpenThread(const std::string& id,
         t.lastUsed = e->lastUsed;
     }
     if (store_.Load(id, t.history)) {
-        RefreshSystemPrompt(t);
+        if (!KeepsSystemPrompt(t)) RefreshSystemPrompt(t);
         // Sessions from before threads have no title yet.
         if (t.title.empty()) {
             auto first = std::ranges::find_if(t.history, IsUserTurn);
@@ -2958,6 +3006,26 @@ void ChatFrame::RefreshSystemPrompt(Thread& t) {
     auto& m = t.history[0];
     if (!m.is_object() || m.value("role", std::string{}) != "system") return;
     m["content"] = SystemPrompt(t);
+}
+
+bool ChatFrame::KeepsSystemPrompt(Thread& t) const {
+    const auto last = std::ranges::find_if(t.history.rbegin(), t.history.rend(), IsUserTurn);
+    if (last == t.history.rend() || !IsLocalRecordId(StringField(*last, "model"))) return false;
+    if (StringField(t.history[0], "role") != "system") return false;
+    const std::string agents = LoadAgentsInstructions(t.cwd);
+    std::string fixed = BaseSystemPrompt();
+    if (!agents.empty()) fixed += "\n\n" + agents;
+    const std::string saved = StringField(t.history[0], "content");
+    if (!saved.starts_with(fixed)) return false;
+    // Anything else after that is instructions which changed or are gone.
+    const std::string rest = saved.substr(fixed.size());
+    if (!rest.empty() && !rest.starts_with("\n\nProject brief for ")
+        && !rest.starts_with("\n\nOther threads in this folder: ")
+        && !rest.starts_with("\n\n" + SharedCheckoutNote(FindGitRoot(t.cwd),
+                                                         store_.WorktreesDir())))
+        return false;
+    t.lastAgentsContent = agents;
+    return true;
 }
 
 std::vector<ChatFrame::FolderThread> ChatFrame::FolderThreads(const std::string& cwd) const {
@@ -3112,6 +3180,10 @@ void ChatFrame::RestoreCanvasFromHistory() {
 
         if (role == "user") {
             if (!m.contains("content") || !m["content"].is_string()) continue;
+            if (m.value("nudge", false)) {
+                canvas_->AddBlock(NoticeBlock(kNudgeNotice));
+                continue;
+            }
             if (IsUserTurn(m)) {
                 wxString notice = modelTracker.Next(m, /*announceFirst=*/false);
                 if (!notice.IsEmpty()) canvas_->AddBlock(NoticeBlock(notice));
@@ -3223,8 +3295,7 @@ void ChatFrame::PickModel(int modelIndex) {
     currentModelIndex_ = modelIndex;
     if (const size_t i = (size_t)(modelIndex - kLocalIndexBase);
         modelIndex >= kLocalIndexBase && i < remoteModels_.local.size())
-        Preferences::SetLocalModel(remoteModels_.local[i].id,
-                                   remoteModels_.local[i].contextWindow);
+        Preferences::SetLocalModelId(remoteModels_.local[i].id);
     Preferences::SetLastModelIndex(modelIndex);
     UpdateImageWarning();
 }
@@ -3277,6 +3348,14 @@ void ChatFrame::FetchLocalModelsAsync() {
         localModelsWorker_.join();
     }
     const std::string server = Preferences::GetLocalServer();
+    if (server != localModelsServer_) {
+        // Another server may give the same model another window.
+        for (LocalModel& m : remoteModels_.local) {
+            m.contextWindow = Preferences::GetLocalModelWindow(server, m.id);
+            m.listed = false;
+        }
+        localModelsServer_ = server;
+    }
     if (server.empty()) {
         localModelsFetching_ = false;
         MergeLocalModels(remoteModels_.local, {});
@@ -3296,6 +3375,12 @@ void ChatFrame::FetchLocalModelsAsync() {
             localModelsFetching_ = false;
             localModelsFetched_ = std::chrono::steady_clock::now();
             if (!result.error.empty()) LogDebug("local models: " + result.error);
+            for (LocalModel& m : result.models) {
+                if (m.contextWindow > 0)
+                    Preferences::SetLocalModelWindow(server, m.id, m.contextWindow);
+                else
+                    m.contextWindow = Preferences::GetLocalModelWindow(server, m.id);
+            }
             // On failure too: a server that is down offers no models.
             MergeLocalModels(remoteModels_.local, std::move(result.models));
             RebuildModelChoice();
@@ -4653,7 +4738,9 @@ void ChatFrame::ShowImportDialog() {
         std::string role = m.value("role", std::string{});
         if (role == "system") continue;
 
-        if (role == "user") {
+        if (role == "user" && m.value("nudge", false)) {
+            importCanvas_->AddBlock(NoticeBlock(kNudgeNotice));
+        } else if (role == "user") {
             if (IsUserTurn(m)) {
                 wxString notice = modelTracker.Next(m, /*announceFirst=*/true);
                 if (!notice.IsEmpty()) importCanvas_->AddBlock(NoticeBlock(notice));
@@ -4775,6 +4862,7 @@ void ChatFrame::StartTurn(Thread& t, const wxString& userText,
                         std::vector<PendingImage> images,
                         const std::string& hiddenInstructions) {
     t.overflowRetried = false;
+    t.stepRetries = 0;
     t.stopRequested = false;
     t.failure.clear();
     t.turnModelIndex = ModelIndexFor(t);
@@ -4897,6 +4985,7 @@ nlohmann::json ChatFrame::BuildModelView(const Thread& t) const {
     if (!t.history.empty() && t.history[0].is_object()
         && t.history[0].value("role", std::string{}) == "system") {
         view.push_back(t.history[0]);
+        view.back().erase("prunedMarked");
     }
 
     // Summary checkpoints become the new head after compaction.
@@ -4916,64 +5005,37 @@ nlohmann::json ChatFrame::BuildModelView(const Thread& t) const {
             !note.empty() && tail.back()["content"].is_string())
             tail.back()["content"] = tail.back()["content"].get<std::string>()
                                      + "\n\n[gritcode: " + note + "]";
+        if (m.value("pruned", false)) {
+            const std::string c = StringField(tail.back(), "content");
+            if ((int)c.size() > kToolOutputMaxChars)
+                tail.back()["content"] = c.substr(0, kToolOutputMaxChars)
+                                         + "\n[output truncated by compaction]";
+        }
+        tail.back().erase("pruned");
+        tail.back().erase("nudge");
     }
-
-    PruneToolOutputs(tail);
 
     for (auto& m : tail) view.push_back(std::move(m));
     return view;
 }
 
-void ChatFrame::PruneToolOutputs(nlohmann::json& tail) const {
-    if (!tail.is_array() || tail.empty()) return;
-    int n = (int)tail.size();
-
-    // Walk newest->oldest: assign each message a turn index (0 = newest)
-    // and the cumulative tool-output token count below it.
-    std::vector<int> turnOf(n, 0);
-    std::vector<int> toolTokensBelow(n, 0);
-    int curTurn = 0;
-    int toolTokens = 0;
-    for (int i = n - 1; i >= 0; --i) {
-        turnOf[i] = curTurn;
-        const auto& m = tail[i];
-        if (m.value("role", std::string{}) == "user") ++curTurn;
-        toolTokensBelow[i] = toolTokens;
-        if (m.value("role", std::string{}) == "tool")
-            toolTokens += EstimateMessageTokens(m);
+void ChatFrame::UpdatePrunedOutputs(Thread& t) {
+    if (t.history.empty()) return;
+    const bool local = CompletionRoute(ModelIndexFor(t), t.turnModelIndex, remoteModels_).local;
+    const bool marked = t.history[0].value("prunedMarked", false);
+    size_t end = t.history.size();
+    if (local) {
+        // Re-reading a long conversation can take a local server many
+        // minutes, so nothing already sent changes until the window is full
+        // (MaybeCompactThenSend). A thread saved before outputs were marked
+        // gets the marks its last request implied: the one that the last
+        // assistant message answered.
+        if (marked) return;
+        while (end > 0 && StringField(t.history[end - 1], "role") != "assistant") --end;
+        if (end > 0) --end;
     }
-
-    // First pass: how much would be freed by truncating stale outputs.
-    int freedChars = 0;
-    for (int i = 0; i < n; ++i) {
-        const auto& m = tail[i];
-        if (!m.is_object() || m.value("role", std::string{}) != "tool")
-            continue;
-        if (!m.contains("content") || !m["content"].is_string()) continue;
-        bool fresh = turnOf[i] < kPruneFreshTurns
-                     || toolTokensBelow[i] < kPruneProtectTokens;
-        if (fresh) continue;
-        const auto& c = m["content"].get_ref<const std::string&>();
-        if ((int)c.size() > kToolOutputMaxChars)
-            freedChars += (int)c.size() - kToolOutputMaxChars;
-    }
-
-    // Only prune when it actually matters.
-    if (freedChars / 4 < kPruneMinFreedTokens) return;
-
-    for (int i = 0; i < n; ++i) {
-        auto& m = tail[i];
-        if (!m.is_object() || m.value("role", std::string{}) != "tool")
-            continue;
-        if (!m.contains("content") || !m["content"].is_string()) continue;
-        bool fresh = turnOf[i] < kPruneFreshTurns
-                     || toolTokensBelow[i] < kPruneProtectTokens;
-        if (fresh) continue;
-        std::string c = m["content"].get<std::string>();
-        if ((int)c.size() <= kToolOutputMaxChars) continue;
-        m["content"] = c.substr(0, kToolOutputMaxChars)
-                       + "\n[output truncated by compaction]";
-    }
+    MarkStaleToolOutputs(t.history, end, 4 * kPruneMinFreedTokens, /*onlyNew=*/false);
+    t.history[0]["prunedMarked"] = true;
 }
 
 Block ChatFrame::MakeImageBlock(const std::string& hash, const std::string& mime,
@@ -5020,7 +5082,10 @@ void ChatFrame::StartCompletion(Thread& t) {
     // call DoSendActualRequest itself once history has been rewritten.
     // Skipped while t.compacting is true so a chained ApplyCompaction
     // doesn't re-evaluate the same condition.
-    if (!t.compacting && MaybeCompactThenSend(t)) return;
+    if (!t.compacting) {
+        UpdatePrunedOutputs(t);
+        if (MaybeCompactThenSend(t)) return;
+    }
     DoSendActualRequest(t);
 }
 
@@ -5032,6 +5097,8 @@ void ChatFrame::DoSendActualRequest(Thread& t) {
     t.thinkingEmitted = false;
     t.liveThinkingIdx = -1;
     t.finishReason.clear();
+    t.streamError.clear();
+    t.toolCallDropped = false;
     t.sseBuf.clear();
     t.mdStream = MakeMdStream(t);
 
@@ -5280,6 +5347,16 @@ void ChatFrame::OnStreamData(Thread& t, std::string_view chunk, bool streamEnded
         if (payload == "[DONE]") continue;
         try {
             auto j = nlohmann::json::parse(payload);
+            // An error after the reply began. oMLX reports a tool call it
+            // couldn't parse this way (code invalid_tool_call or
+            // incomplete_tool_call) and leaves the call out.
+            if (const auto err = j.find("error"); err != j.end() && !err->is_null()) {
+                t.streamError = err->is_string() ? err->get<std::string>()
+                                                 : StringField(*err, "message");
+                if (t.streamError.empty()) t.streamError = err->dump();
+                t.toolCallDropped = StringField(*err, "code").ends_with("_tool_call");
+                continue;
+            }
             if (!j.contains("choices") || j["choices"].empty()) continue;
             const auto& choice = j["choices"][0];
             if (choice.contains("finish_reason")
@@ -5470,6 +5547,12 @@ void ChatFrame::OnStreamDone(Thread& t, WebResponse resp) {
         return;
     }
 
+    // The model is loaded now, which is when some servers can tell its context
+    // window. Once per run is enough to notice a changed one too.
+    if (IsLocalRecordId(t.requestModel) && !localModelsFetching_
+        && localWindowsAsked_.insert(t.requestModel).second)
+        FetchLocalModelsAsync();
+
     HandleCompletion(t, wxString());
 }
 
@@ -5508,9 +5591,7 @@ void ChatFrame::HandleCompletion(Thread& t, const wxString& errorIfFailed,
         // A subagent's turn is never retried: its history stays, showing the
         // task and how far it got.
         const bool rollBack = t.parent.empty();
-        ShowTurnFailure(t, freeModelStall ? FreeModelStallNotice()
-                                          : NoticeBlock(errorIfFailed),
-                        /*promptRolledBack=*/rollBack);
+        bool promptRolledBack = rollBack;
         // Roll back the failed turn from t.history: drop any tool messages plus
         // the trailing user message that triggered this turn. Without this,
         // every retry would carry a growing tail of orphan user messages and
@@ -5518,16 +5599,32 @@ void ChatFrame::HandleCompletion(Thread& t, const wxString& errorIfFailed,
         // The canvas keeps the rendered prompt + error blocks so the user sees
         // what happened — only the model's view of history is rewound.
         while (rollBack && !t.history.empty()) {
+            // A summary stands for the messages it replaced, so it stays, and
+            // so does what the model still has from before it. Only a prompt
+            // sent right before the compaction goes.
+            if (t.history.back().value("isSummary", false)) {
+                const auto prompt = t.history.end() - 2;
+                promptRolledBack = t.history.size() > 1 && IsUserTurn(*prompt)
+                                   && !prompt->value("compacted", false);
+                if (promptRolledBack) t.history.erase(prompt);
+                break;
+            }
             std::string role = t.history.back().value("role", std::string{});
             if (role == "tool" || role == "assistant") {
                 t.history.pop_back();
                 continue;
             }
             if (role == "user") {
+                // After a retried step only the nudge goes: the user's own
+                // message stays.
+                promptRolledBack = IsUserTurn(t.history.back());
                 t.history.pop_back();
             }
             break;
         }
+        ShowTurnFailure(t, freeModelStall ? FreeModelStallNotice()
+                                          : NoticeBlock(errorIfFailed),
+                        promptRolledBack);
         FinalizeTurn(t, true);
         return;
     }
@@ -5535,12 +5632,14 @@ void ChatFrame::HandleCompletion(Thread& t, const wxString& errorIfFailed,
     // The reply stopped at max_tokens. With tool calls the truncated
     // arguments already produce a retry error for the model; for a plain
     // reply, tell the user instead of ending silently.
-    if (t.finishReason == "length" && t.activeToolCalls.empty()) {
+    if (t.finishReason == "length" && t.activeToolCalls.empty() && !t.toolCallDropped) {
         RenderErrorBlock(t, FormatU8(
             "The reply was cut off: it reached the output limit ({} tokens). "
             "Say \"continue\" to let the model pick up where it stopped.",
             t.requestMaxTokens));
     }
+
+    if (t.activeToolCalls.empty() && RetryFailedStep(t)) return;
 
     if (t.activeToolCalls.empty()) {
         // Plain assistant message — record and finish.
@@ -5557,6 +5656,8 @@ void ChatFrame::HandleCompletion(Thread& t, const wxString& errorIfFailed,
         FinalizeTurn(t);
         return;
     }
+
+    t.stepRetries = 0;
 
     // Record the assistant message that triggered the tool calls. The model
     // may have produced both content and tool_calls in one turn, so include
@@ -5708,6 +5809,53 @@ void ChatFrame::HandleCompletion(Thread& t, const wxString& errorIfFailed,
     }
 }
 
+bool ChatFrame::RetryFailedStep(Thread& t) {
+    const bool empty =
+        t.activeAssistantText.find_first_not_of(" \t\r\n") == std::string::npos;
+    if (!t.toolCallDropped) {
+        if (!t.streamError.empty()) {
+            RenderErrorBlock(t, wxString::FromUTF8("The model server reported an error: "
+                                                   + t.streamError));
+            return false;
+        }
+        // A reply cut off at the output limit has its own message.
+        if (!empty || t.finishReason == "length") return false;
+    }
+    if (t.stepRetries >= kMaxStepRetries) {
+        RenderErrorBlock(t, FormatU8(
+            "The model's steps kept coming back empty or as invalid tool calls, so gritcode "
+            "stopped after asking {} times. Say \"continue\" to let it try again.",
+            kMaxStepRetries));
+        return false;
+    }
+    ++t.stepRetries;
+
+    std::string nudge = t.toolCallDropped
+        ? "Your last tool call was dropped because its arguments weren't valid JSON, so nothing "
+          "ran."
+        : "Your last reply was empty: no text and no tool call arrived. If you meant to call a "
+          "tool, its arguments probably weren't valid JSON, and nothing ran.";
+    nudge += " Make the call again, with every key followed by a colon and a quoted, escaped "
+             "value (\"old_str\": \"...\").";
+    nudge += t.stepRetries == 1
+        ? " For a big edit, use a shorter old_str or write_file."
+        : " The same call has failed before, so do it another way: a much shorter old_str, "
+          "write_file with the whole file, or bash.";
+    if (!t.toolCallDropped) nudge += " If the task is finished, say so in a short summary.";
+
+    // Never empty: some APIs refuse that, and two user messages in a row.
+    nlohmann::json msg = {{"role", "assistant"},
+                          {"content", empty ? std::string("(no reply)")
+                                            : std::move(t.activeAssistantText)},
+                          {"model", t.requestModel}};
+    if (!t.activeReasoning.empty()) msg["reasoning_content"] = std::move(t.activeReasoning);
+    t.history.push_back(std::move(msg));
+    t.history.push_back({{"role", "user"}, {"content", std::move(nudge)}, {"nudge", true}});
+    RenderErrorBlock(t, kNudgeNotice);
+    StartCompletion(t);
+    return true;
+}
+
 void ChatFrame::OnToolBatchDone(Thread& t) {
     // User closed the window mid-batch — OnClose vetoed and is waiting for us
     // to complete this phase. Re-fire Close so the second pass through OnClose
@@ -5720,6 +5868,13 @@ void ChatFrame::OnToolBatchDone(Thread& t) {
 
     bool wasCancelled = t.currentToolToken && t.currentToolToken->cancelled.load();
     t.currentToolToken.reset();
+
+    // Other calls of the same reply did arrive; the model has to know that
+    // this one didn't.
+    if (t.toolCallDropped && !t.toolBatch.empty())
+        t.toolBatch.back().result +=
+            "\n\n[gritcode: another tool call in the same message wasn't valid JSON and was "
+            "dropped. Make that call again if it is still needed.]";
 
     for (auto& r : t.toolBatch) {
         const Thread* child = ChildFor(t, r.id);
@@ -6195,6 +6350,13 @@ bool ChatFrame::MaybeCompactThenSend(Thread& t) {
     // unbounded) with OpenCode's bounded preserveRecentBudget.
     ModelRoute route =
         CompletionRoute(ModelIndexFor(t), t.turnModelIndex, remoteModels_);
+    // Without the server's list a local model's window may be only a guess,
+    // and a thread must not be cut down to that.
+    if (route.local
+        && std::ranges::any_of(remoteModels_.local, [&](const LocalModel& m) {
+               return m.id == route.model && m.contextWindow <= 0 && !m.listed;
+           }))
+        return false;
     int usable = route.contextWindow - kBufferTokens;
     int splitIdx = SelectTailSplit(t, std::min(3 * kTailBudgetTokens, usable));
     // Nothing older than the protected tail to summarize.
@@ -6210,6 +6372,15 @@ bool ChatFrame::MaybeCompactThenSend(Thread& t) {
         viewTokens = SelectInlineImages(view, route.contextWindow);
     viewTokens += EstimatePromptTokens(view);
     if (viewTokens < usable) return false;
+
+    // Shortening old outputs keeps more than a summary does, but has a local
+    // server read most of the conversation again: only for ample new room.
+    if (route.local
+        && MarkStaleToolOutputs(t.history, t.history.size(),
+                                std::max(4 * kPruneMinFreedTokens,
+                                         3 * (viewTokens - usable / 4 * 3)),
+                                /*onlyNew=*/true))
+        return false;
 
     RunSummaryThenSend(t, splitIdx);
     return true;
@@ -6253,8 +6424,7 @@ bool ChatFrame::ForceCompactForOverflow(Thread& t) {
     for (int i = (int)t.history.size() - 1; i >= 0; --i) {
         if (!t.history[i].is_object()) continue;
         if (t.history[i].value("compacted", false)) continue;
-        if (t.history[i].value("role", std::string{}) != "user") continue;
-        if (t.history[i].value("isSummary", false)) continue;
+        if (!IsUserTurn(t.history[i])) continue;
         splitIdx = i;
         break;
     }

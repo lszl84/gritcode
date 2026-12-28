@@ -38,6 +38,10 @@ std::string NormalizeLocalServer(std::string_view typed);
 // and similar models are left out when the server or the name says so.
 std::vector<LocalModel> ParseLocalModels(const std::string& body);
 
+// Fills in the context windows of loaded models from the body of LM Studio's
+// GET /api/v1/models or Ollama's GET /api/ps.
+void AddLoadedWindows(std::vector<LocalModel>& models, const std::string& body);
+
 struct LocalModelsResult {
     std::vector<LocalModel> models;
     std::string error;  // for the user; empty on success

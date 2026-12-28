@@ -21,6 +21,9 @@ replies: FAIL-500 answers that message with HTTP 500, SSE-CRLF ends lines with
 CRLF and writes `data:` without a space, SSE-UNTERMINATED leaves out [DONE] and
 the blank line after the last event.
 
+Handler.script holds replies to give first, one per streamed chat request (one
+with tools), each a list of raw SSE events, or an HTTP error status.
+
 Every reply waits `delay` seconds first, so turns overlap and the app's
 1-second lastUsed timestamps differ between turns.
 
@@ -97,7 +100,8 @@ class Handler(BaseHTTPRequestHandler):
     auths = []     # and its Authorization header, or None
     gets = []      # the path of every GET (a provider's model list)
     refuse_images = ()  # roles whose messages may hold no images (HTTP 400)
-    models = {}    # model lists by GET path; any other path answers 404
+    script = []    # scripted replies, see above
+    models = {}    # model lists (or whole bodies, as a dict) by GET path; others answer 404
 
     def do_GET(self):
         Handler.gets.append(self.path)
@@ -105,8 +109,9 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
-            self.wfile.write(json.dumps({"object": "list",
-                                         "data": Handler.models[self.path]}).encode())
+            found = Handler.models[self.path]
+            self.wfile.write(json.dumps(found if isinstance(found, dict) else
+                                        {"object": "list", "data": found}).encode())
             return
         # No model list here: the app keeps its built-in one.
         self.send_response(404)
@@ -147,8 +152,18 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(json.dumps({"choices": [
                     {"index": 0, "message": message, "finish_reason": "stop"}]}).encode())
                 return
-            body = sse(reply_for(messages), "SSE-CRLF" in markers,
-                       "SSE-UNTERMINATED" in markers)
+            scripted = Handler.script.pop(0) if Handler.script and request.get("tools") else None
+            if isinstance(scripted, int):
+                self.send_response(scripted)
+                self.end_headers()
+                self.wfile.write(b'{"error": {"message": "fake model: scripted failure"}}')
+                return
+            if scripted is not None:
+                body = "".join(f"data: {json.dumps(e)}\n\n" for e in scripted)
+                body += "data: [DONE]\n\n"
+            else:
+                body = sse(reply_for(messages), "SSE-CRLF" in markers,
+                           "SSE-UNTERMINATED" in markers)
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.end_headers()

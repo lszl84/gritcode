@@ -78,11 +78,13 @@ To keep Mistral inference in Europe, tick **Use Mistral's EU endpoint** in Setti
 
 Gritcode works with any server that has an OpenAI-compatible API, such as oMLX, LM Studio, llama.cpp, Ollama or vLLM. In Settings, open the **Local** tab, enter the server's address (for example `localhost:8080`) and press **Check** to see its models. They then appear in the Model dropdown as **Local: …**. Pick a model that supports tool calls.
 
+In long threads, gritcode only adds to what it already sent a local server, so the server can reuse what it has read instead of reading the whole conversation again. Old tool outputs are shortened only when the context is full. If a model's step comes back empty or as an invalid tool call, gritcode asks it to try again, up to three times in a row.
+
 A thread on a local model sends its messages, images, subagents and project brief only to that server. If the server is down, the turn fails with a message instead of moving to a hosted model. The agent's web search and URL fetch tools still use the internet.
 
 When the server says a model has vision (oMLX does), it sees images directly: the ones you attach, and the ones the agent opens itself, such as a screenshot of its work. The last few stay in the conversation, and older ones are replaced by their path, so the model can open them again. If the server says a model takes only text, Gritcode warns you when you attach an image.
 
-**Context limit** sets how much of a conversation the model gets before Gritcode summarizes the older part. Automatic uses the size the server reports, or 32K when it reports none. Lower it if long threads get slow or run out of memory.
+A model gets the full context size its server reports, or 32K when the server reports none. LM Studio and Ollama report it once a model is loaded, so Gritcode asks again after the first reply. Gritcode summarizes the older part of a conversation only when it gets close to that. If long threads get slow or run out of memory, set a smaller context on the server.
 
 ## Claude
 
