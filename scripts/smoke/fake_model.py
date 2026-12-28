@@ -22,7 +22,8 @@ CRLF and writes `data:` without a space, SSE-UNTERMINATED leaves out [DONE] and
 the blank line after the last event.
 
 Handler.script holds replies to give first, one per streamed chat request (one
-with tools), each a list of raw SSE events, or an HTTP error status.
+with tools), each a list of raw SSE events, an HTTP error status, or a (status,
+error) pair. Handler.summary_script does the same for compaction requests.
 
 Every reply waits `delay` seconds first, so turns overlap and the app's
 1-second lastUsed timestamps differ between turns.
@@ -101,6 +102,7 @@ class Handler(BaseHTTPRequestHandler):
     gets = []      # the path of every GET (a provider's model list)
     refuse_images = ()  # roles whose messages may hold no images (HTTP 400)
     script = []    # scripted replies, see above
+    summary_script = []
     models = {}    # model lists (or whole bodies, as a dict) by GET path; others answer 404
 
     def do_GET(self):
@@ -152,7 +154,13 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(json.dumps({"choices": [
                     {"index": 0, "message": message, "finish_reason": "stop"}]}).encode())
                 return
-            scripted = Handler.script.pop(0) if Handler.script and request.get("tools") else None
+            script = Handler.script if request.get("tools") else Handler.summary_script
+            scripted = script.pop(0) if script else None
+            if isinstance(scripted, tuple):
+                self.send_response(scripted[0])
+                self.end_headers()
+                self.wfile.write(json.dumps({"error": scripted[1]}).encode())
+                return
             if isinstance(scripted, int):
                 self.send_response(scripted)
                 self.end_headers()

@@ -271,3 +271,17 @@ nlohmann::json LocalWireMessages(const nlohmann::json& messages, size_t maxArgCh
     if (!waiting.empty()) out.push_back({{"role", "user"}, {"content", std::move(waiting)}});
     return out;
 }
+
+bool IsOutOfMemoryError(int status, std::string error) {
+    if (status == 507) return true;  // oMLX: the model doesn't fit right now
+    std::ranges::transform(error, error.begin(),
+                           [](unsigned char c) { return (char)std::tolower(c); });
+    // oMLX, MLX and vLLM; then Ollama; then LM Studio.
+    constexpr std::array kPhrases = {
+        "prefill_memory_", "memory guard", "memory ceiling", "memory limit", "memory pressure",
+        "out of memory", "outofmemory", "insufficient memory", "not enough memory",
+        "more system memory", "insufficient system resources"};
+    return std::ranges::any_of(kPhrases, [&](const char* phrase) {
+        return error.find(phrase) != std::string::npos;
+    });
+}

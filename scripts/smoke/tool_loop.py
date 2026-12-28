@@ -197,8 +197,8 @@ try:
     check(len(turn(g, "work")) == 9, "a call that arrives starts the count again")
 
     print("-- another error in the stream")
-    Handler.script = [[THOUGHT, {"error": {"message": "out of memory", "code": None}}]]
-    check(len(turn(g, "hi")) == 1 and "out of memory" in shown(g), "is shown, not retried")
+    Handler.script = [[THOUGHT, {"error": {"message": "something broke", "code": None}}]]
+    check(len(turn(g, "hi")) == 1 and "something broke" in shown(g), "is shown, not retried")
 
     print("-- old tool outputs")
     g.new_thread(P)

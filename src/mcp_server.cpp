@@ -266,6 +266,12 @@ json MCPServer::HandleRequest(const json& request) {
             return err(-32602, "missing/invalid 'address' param");
         return okResult(cb_.setLocalServer(params["address"].get<std::string>()));
     }
+    if (method == "setLocalMemoryWait") {
+        if (!cb_.setLocalMemoryWait) return err(-32603, "not ready");
+        if (!params.contains("wait") || !params["wait"].is_boolean())
+            return err(-32602, "missing/invalid 'wait' param");
+        return okResult(cb_.setLocalMemoryWait(params["wait"].get<bool>()));
+    }
     if (method == "hitTest") {
         if (!cb_.hitTest) return err(-32603, "not ready");
         if (!params.contains("x") || !params.contains("y"))

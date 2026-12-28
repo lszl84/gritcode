@@ -237,6 +237,16 @@ private:
         // was a tool call it couldn't parse and left out.
         std::string streamError;
         bool toolCallDropped = false;
+        // Whether the in-flight request (a completion or a summary) went to
+        // the local server, and whether streamError says it ran out of memory.
+        bool requestLocal = false;
+        bool streamOutOfMemory = false;
+        // Waiting for the local server to have enough memory (WaitForMemory):
+        // when the wait began, until a reply arrives; when to try again, unset
+        // while a try is under way; and the tries since the last whole reply.
+        std::optional<std::chrono::steady_clock::time_point> memoryWaitSince;
+        std::optional<std::chrono::steady_clock::time_point> memoryRetryAt;
+        int memoryTries = 0;
         // Failed steps the model was asked to redo since its last tool call
         // that arrived (see RetryFailedStep).
         int stepRetries = 0;
@@ -548,6 +558,7 @@ private:
     ThreadList* threadList_ = nullptr;
     // Refreshes the rows' current step while a thread of the folder runs.
     wxTimer threadPaneTimer_;
+    wxTimer memoryTimer_;  // runs while a thread waits for memory
     // The active folder's threads, most recent first, each followed by its
     // subagents.
     std::vector<ThreadRow> FolderRows();
@@ -776,6 +787,14 @@ private:
     // dropped as invalid, asks the model to redo the step instead of ending
     // the turn. False when the turn should end as usual.
     bool RetryFailedStep(Thread& t);
+    // The local server had too little memory for the request in flight: drops
+    // what arrived of the reply and sends the request again later, for as long
+    // as it takes. False when the turn should fail with the error (`why`)
+    // instead: a hosted model, or the user turned this off or stopped the turn.
+    bool WaitForMemory(Thread& t, const std::string& why);
+    void OnMemoryTimer();
+    // A reply arrives after such a wait: says so in the chat.
+    void EndMemoryWait(Thread& t);
     // Index into t.history marking the start of the verbatim tail (the most
     // recent ~kTailBudgetTokens of non-summary, non-system, non-compacted
     // messages). Messages before this index are the head to summarize. Never

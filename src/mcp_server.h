@@ -71,7 +71,7 @@ struct MCPCallbacks {
     std::function<nlohmann::json(int)> setModel;
 
     // Returns {modelIndex, models, hasDeepseekKey, hasMistralKey,
-    // mistralEuEndpoint, localServer, enableGritHistory} — non-secret preferences snapshot
+    // mistralEuEndpoint, localServer, localMemoryWait, enableGritHistory} — non-secret preferences snapshot
     // useful for verifying persistence and key-presence in tests. The actual
     // key values are never returned over MCP.
     std::function<nlohmann::json()> getPreferences;
@@ -85,6 +85,10 @@ struct MCPCallbacks {
     // in its normalized form, and its model list is fetched. Empty removes
     // it. Returns {ok, localServer}. Test hook.
     std::function<nlohmann::json(const std::string&)> setLocalServer;
+
+    // Set whether local turns wait for memory, as the Settings checkbox does.
+    // Returns {ok, localMemoryWait}. Test hook.
+    std::function<nlohmann::json(bool)> setLocalMemoryWait;
 
     // Test-only selection drivers. Let MCP-driven tests exercise the same
     // HitTest / selection state the mouse events use, without simulating

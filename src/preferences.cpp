@@ -28,6 +28,7 @@ const char* kReasoningEffortKey = "/DeepSeek/ReasoningEffort";
 const char* kClaudeEffortKey  = "/Claude/Effort";
 const char* kMistralEuKey     = "/Mistral/EuEndpoint";
 const char* kLocalServerKey   = "/Local/Server";
+const char* kLocalMemoryWaitKey = "/Local/WaitForMemory";
 const char* kLocalModelKey    = "/Local/Model";
 const char* kLocalWindowsKey  = "/Local/ContextWindows";
 const char* kOldLocalWindowKey = "/Local/ModelContextWindow";  // 0.8.0: of kLocalModelKey
@@ -119,6 +120,18 @@ bool Preferences::GetMistralEuEndpoint() {
 void Preferences::SetMistralEuEndpoint(bool eu) {
     auto* cfg = wxConfigBase::Get();
     cfg->Write(kMistralEuKey, eu);
+    cfg->Flush();
+}
+
+bool Preferences::GetLocalMemoryWait() {
+    bool v = true;
+    wxConfigBase::Get()->Read(kLocalMemoryWaitKey, &v, true);
+    return v;
+}
+
+void Preferences::SetLocalMemoryWait(bool wait) {
+    auto* cfg = wxConfigBase::Get();
+    cfg->Write(kLocalMemoryWaitKey, wait);
     cfg->Flush();
 }
 

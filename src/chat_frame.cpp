@@ -678,6 +678,13 @@ bool DropUnanswered(std::vector<nlohmann::json>& h, bool rejected) {
     return promptDropped;
 }
 
+// How long a turn waits before it asks a local server that was out of memory
+// again (see ChatFrame::WaitForMemory). The tests shorten it.
+std::chrono::seconds MemoryRetryInterval() {
+    const char* s = std::getenv("GRIT_MEMORY_RETRY_SECONDS");
+    return std::chrono::seconds(s && *s ? std::max(1, std::atoi(s)) : 30);
+}
+
 // What the user sees in place of a "nudge": the message gritcode sends on its
 // own to have a failed step redone (ChatFrame::RetryFailedStep).
 constexpr const char* kNudgeNotice =
@@ -1738,6 +1745,8 @@ ChatFrame::ChatFrame(const std::string& newThreadCwd)
     threadPaneTimer_.SetOwner(this);
     Bind(wxEVT_TIMER, [this](wxTimerEvent&) { UpdateThreadPane(FolderRows()); },
          threadPaneTimer_.GetId());
+    memoryTimer_.SetOwner(this);
+    Bind(wxEVT_TIMER, [this](wxTimerEvent&) { OnMemoryTimer(); }, memoryTimer_.GetId());
 
     splitter_->Initialize(innerSplitter_);   // Right pane only at start
     innerSplitter_->Initialize(mainPanel_);  // Editor hidden at start
@@ -1876,6 +1885,7 @@ ChatFrame::ChatFrame(const std::string& newThreadCwd)
             return {
                 {"threadId", t.id},
                 {"streaming", t.streaming},
+                {"waitingForMemory", t.memoryWaitSince.has_value()},
                 {"toolIter", t.toolIter},
                 {"historyLen", (int)t.history.size()},
                 {"pendingQueue", std::move(queue)},
@@ -2015,6 +2025,7 @@ ChatFrame::ChatFrame(const std::string& newThreadCwd)
                  Preferences::HasApiKey(Preferences::Provider::Mistral)},
                 {"mistralEuEndpoint", Preferences::GetMistralEuEndpoint()},
                 {"localServer", Preferences::GetLocalServer()},
+                {"localMemoryWait", Preferences::GetLocalMemoryWait()},
                 {"enableGritHistory", Preferences::GetEnableGritHistory()},
             };
         });
@@ -2032,6 +2043,12 @@ ChatFrame::ChatFrame(const std::string& newThreadCwd)
             Preferences::SetLocalServer(NormalizeLocalServer(address));
             FetchLocalModelsAsync();
             return {{"ok", true}, {"localServer", Preferences::GetLocalServer()}};
+        });
+    };
+    cb.setLocalMemoryWait = [guiSync](bool wait) -> nlohmann::json {
+        return guiSync([wait]() -> nlohmann::json {
+            Preferences::SetLocalMemoryWait(wait);
+            return {{"ok", true}, {"localMemoryWait", wait}};
         });
     };
     cb.hitTest = [this, guiSync](int x, int y) -> nlohmann::json {
@@ -2631,6 +2648,20 @@ void ChatFrame::RequestCancel(Thread& t) {
         return;
     }
     if (t.streaming) t.stopRequested = true;
+    // Between two tries nothing is in flight that would end the turn. Not
+    // ended right here, as callers go through threads_.
+    if (t.memoryRetryAt) {
+        t.memoryRetryAt.reset();
+        CallAfter([this, id = t.id, gen = ++t.gen] {
+            Thread* t = Find(id, gen);
+            if (!t || !t->streaming || quitRequested_) return;
+            t->compacting = false;
+            t->compactionSplitIdx = -1;
+            t->compactionHeadCount = 0;
+            RenderErrorBlock(*t, "Cancelled.");
+            FinalizeTurn(*t, true);
+        });
+    }
     // Idempotent on a finished request — Cancel just sets an atomic.
     t.request.Cancel();
     // A Claude turn gets SIGINT, so Claude Code ends it cleanly.
@@ -2779,6 +2810,7 @@ std::vector<ThreadRow> ChatFrame::FolderRows() {
 }
 
 wxString ChatFrame::CurrentStep(Thread& t) {
+    if (t.memoryWaitSince) return "waiting for memory";
     if (t.compacting) return "compacting";
     // The tool calls without a result yet: a Claude message keeps its calls
     // until their first result arrives, other turns record them in history
@@ -3650,6 +3682,9 @@ void ChatFrame::OnCanvasLink(wxCommandEvent& e) {
     if (e.GetString() == "gritcode://settings") {
         wxCommandEvent ev;
         OnSettings(ev);
+    } else if (e.GetString() == "gritcode://stop-waiting") {
+        // The link of a wait that is over does nothing.
+        if (Active().memoryWaitSince) RequestCancel(Active());
     } else if (e.GetString().StartsWith("gritcode://thread/", &threadId)) {
         SelectThread(threadId.utf8_string());
     }
@@ -5131,6 +5166,7 @@ void ChatFrame::DoSendActualRequest(Thread& t) {
     t.finishReason.clear();
     t.streamError.clear();
     t.toolCallDropped = false;
+    t.streamOutOfMemory = false;
     t.sseBuf.clear();
     t.mdStream = MakeMdStream(t);
 
@@ -5251,6 +5287,8 @@ void ChatFrame::DoSendActualRequest(Thread& t) {
             }
         }
     }
+
+    t.requestLocal = route.local;
 
     // The model gets the stored images themselves, or notes saying where they
     // are. Either way a message's `images` stays off the wire.
@@ -5387,6 +5425,8 @@ void ChatFrame::OnStreamData(Thread& t, std::string_view chunk, bool streamEnded
                                                  : StringField(*err, "message");
                 if (t.streamError.empty()) t.streamError = err->dump();
                 t.toolCallDropped = StringField(*err, "code").ends_with("_tool_call");
+                t.streamOutOfMemory =
+                    !t.toolCallDropped && IsOutOfMemoryError(0, err->dump());
                 continue;
             }
             if (!j.contains("choices") || j["choices"].empty()) continue;
@@ -5406,6 +5446,7 @@ void ChatFrame::OnStreamData(Thread& t, std::string_view chunk, bool streamEnded
             // assistant message in history or returns 400.
             for (const char* f : {"reasoning_content", "reasoning", "reasoning_text"}) {
                 if (delta.contains(f) && delta[f].is_string()) {
+                    if (!delta[f].get_ref<const std::string&>().empty()) EndMemoryWait(t);
                     t.activeReasoning += delta[f].get<std::string>();
                     UpdateLiveThinking(t);
                     break;
@@ -5415,6 +5456,7 @@ void ChatFrame::OnStreamData(Thread& t, std::string_view chunk, bool streamEnded
                 // A string, or from Mistral while the model thinks a list of
                 // chunks holding the reasoning.
                 ContentParts parts = SplitContent(delta["content"]);
+                if (!parts.reasoning.empty() || !parts.text.empty()) EndMemoryWait(t);
                 if (!parts.reasoning.empty()) {
                     t.activeReasoning += parts.reasoning;
                     UpdateLiveThinking(t);
@@ -5433,6 +5475,7 @@ void ChatFrame::OnStreamData(Thread& t, std::string_view chunk, bool streamEnded
             // ---- tool_calls ----
             if (delta.contains("tool_calls") && delta["tool_calls"].is_array()
                 && !delta["tool_calls"].empty()) {
+                EndMemoryWait(t);
                 // Same as the content case — render thinking before any
                 // tool block lands. RenderToolBlock fires later in
                 // HandleCompletion, but emitting here keeps the order
@@ -5510,6 +5553,12 @@ void ChatFrame::OnStreamDone(Thread& t, WebResponse resp) {
         return;
     }
 
+    // Too little memory passes, so the request goes out again as it is. Asked
+    // first: the server's advice ("reduce context") reads like an overflow.
+    const bool outOfMemory = !resp.ok && !resp.networkError && t.requestLocal
+                             && IsOutOfMemoryError(resp.status, t.sseBuf);
+    if (outOfMemory && WaitForMemory(t, ExtractErrorBody(t).utf8_string())) return;
+
     if (!resp.ok) {
         // Layer 3: context-overflow recovery. Force one compaction and
         // retry; if it overflows again, fall through to the error path.
@@ -5517,7 +5566,7 @@ void ChatFrame::OnStreamDone(Thread& t, WebResponse resp) {
             CompletionRoute(ModelIndexFor(t), t.turnModelIndex, remoteModels_);
         bool isOverflow = false;
         // Local servers don't agree on the status for it.
-        if (resp.status == 400 || (route.local && resp.status > 400)) {
+        if (!outOfMemory && (resp.status == 400 || (route.local && resp.status > 400))) {
             std::string errBody =
                 ExtractErrorBody(t).ToStdString(wxConvUTF8);
             // Mistral's "prompt too long" is error code 3059.
@@ -5579,12 +5628,15 @@ void ChatFrame::OnStreamDone(Thread& t, WebResponse resp) {
         // Sending the same again would fail the same way, unlike after a
         // server or network failure.
         const bool rejected = isOverflow
-                              || (!resp.networkError
+                              || (!resp.networkError && !outOfMemory
                                   && (resp.status == 400 || resp.status == 413
                                       || resp.status == 415 || resp.status == 422));
         HandleCompletion(t, detail, /*freeModelStall=*/false, rejected);
         return;
     }
+
+    // The same after the reply began. One that had ended is complete.
+    if (t.streamOutOfMemory && t.finishReason.empty() && WaitForMemory(t, t.streamError)) return;
 
     // The model is loaded now, which is when some servers can tell its context
     // window. Once per run is enough to notice a changed one too.
@@ -5641,6 +5693,8 @@ void ChatFrame::HandleCompletion(Thread& t, const wxString& errorIfFailed,
         FinalizeTurn(t, true);
         return;
     }
+
+    if (t.streamError.empty()) t.memoryTries = 0;
 
     // The reply stopped at max_tokens. With tool calls the truncated
     // arguments already produce a retry error for the model; for a plain
@@ -5822,6 +5876,69 @@ void ChatFrame::HandleCompletion(Thread& t, const wxString& errorIfFailed,
     }
 }
 
+bool ChatFrame::WaitForMemory(Thread& t, const std::string& why) {
+    if (!t.requestLocal || t.stopRequested || !Preferences::GetLocalMemoryWait()) return false;
+    // What the user saw of the reply stays in the chat; the model starts over.
+    const bool begun = !t.activeAssistantText.empty();
+    EmitPendingThinking(t);
+    t.activeAssistantText.clear();
+    t.activeReasoning.clear();
+    t.activeToolCalls.clear();
+
+    const auto now = std::chrono::steady_clock::now();
+    if (!t.memoryWaitSince) {
+        t.memoryWaitSince = now;
+        Block b = NoticeBlock(
+            "The local model server is out of memory. Gritcode waits and tries again until "
+            "there is enough; the finished steps are kept."
+            + wxString(begun ? " The reply above will start over." : "")
+            + (why.empty() ? wxString() : "\n\n" + wxString::FromUTF8(why)) + "\n\n");
+        InlineRun link;
+        link.text = "Stop waiting";
+        link.bold = true;
+        link.link = "gritcode://stop-waiting";
+        b.rawText += link.text;
+        b.visibleText += link.text;
+        b.runs.push_back(std::move(link));
+        AddLocalBlock(t, std::move(b));
+        Persist(t);  // it may take hours
+    }
+    // Each try may have the server load the model again, so they get rarer.
+    t.memoryRetryAt = now + std::min(++t.memoryTries, 4) * MemoryRetryInterval();
+    if (!memoryTimer_.IsRunning()) memoryTimer_.Start(1000);
+    return true;
+}
+
+void ChatFrame::OnMemoryTimer() {
+    const auto now = std::chrono::steady_clock::now();
+    // Collected first: sending can change threads_.
+    std::vector<std::string> due;
+    bool waiting = false;
+    for (const Thread& t : threads_) {
+        if (!t.memoryRetryAt) continue;
+        if (*t.memoryRetryAt <= now) due.push_back(t.id);
+        else waiting = true;
+    }
+    if (!waiting) memoryTimer_.Stop();
+    for (const std::string& id : due) {
+        Thread* t = Find(id);
+        if (!t || !t->memoryRetryAt) continue;
+        t->memoryRetryAt.reset();
+        if (t->compacting) RunSummaryThenSend(*t, t->compactionSplitIdx);
+        else StartCompletion(*t);
+    }
+}
+
+void ChatFrame::EndMemoryWait(Thread& t) {
+    if (!t.memoryWaitSince) return;
+    const auto minutes = std::chrono::round<std::chrono::minutes>(
+        std::chrono::steady_clock::now() - *t.memoryWaitSince).count();
+    t.memoryWaitSince.reset();
+    AddLocalBlock(t, NoticeBlock(
+        minutes < 1 ? wxString("The server has enough memory again.")
+                    : FormatU8("The server has enough memory again, after {} min.", minutes)));
+}
+
 bool ChatFrame::RetryFailedStep(Thread& t) {
     const bool empty =
         t.activeAssistantText.find_first_not_of(" \t\r\n") == std::string::npos;
@@ -5939,6 +6056,9 @@ void ChatFrame::FinalizeTurn(Thread& t, bool wasCancelledOrError) {
     t.liveThinkingIdx = -1;
     if (Shown(t)) canvas_->SetThinking(false);
     t.streaming = false;
+    t.memoryWaitSince.reset();
+    t.memoryRetryAt.reset();
+    t.memoryTries = 0;
     t.activeAssistantText.clear();
     t.activeReasoning.clear();
     t.activeToolCalls.clear();
@@ -6452,11 +6572,14 @@ void ChatFrame::RunSummaryThenSend(Thread& t, int splitIdx) {
     t.compactionHeadCount = splitIdx;
     t.summarySseBuf.clear();
     t.summaryText.clear();
+    t.streamError.clear();
+    t.streamOutOfMemory = false;
 
-    RenderErrorBlock(t, FormatU8(
-        "📦 Compacting context - summarizing {} older messages before "
-        "continuing. This usually takes a few seconds…",
-        t.compactionHeadCount));
+    if (!t.memoryWaitSince)  // said before the first try
+        RenderErrorBlock(t, FormatU8(
+            "📦 Compacting context - summarizing {} older messages before "
+            "continuing. This usually takes a few seconds…",
+            t.compactionHeadCount));
 
     // Render the head as plain text. We feed the summary model a flat
     // transcript rather than the raw tool_calls / tool_result structure —
@@ -6512,6 +6635,7 @@ void ChatFrame::RunSummaryThenSend(Thread& t, int splitIdx) {
     // A local model may think first, and its window may be small: a larger
     // budget, but no more than a quarter of the window, and a careful estimate
     // of what fits beside it.
+    t.requestLocal = route.local;
     const int summaryTokens = route.local ? std::min(2 * kSummaryMaxTokens, route.contextWindow / 4)
                                           : kSummaryMaxTokens;
     size_t maxChars = route.local
@@ -6622,6 +6746,12 @@ void ChatFrame::OnSummaryStreamData(Thread& t, std::string_view chunk, bool stre
         if (payload == "[DONE]") continue;
         try {
             auto j = nlohmann::json::parse(payload);
+            if (const auto err = j.find("error"); err != j.end() && !err->is_null()) {
+                t.streamError = err->is_string() ? err->get<std::string>()
+                                                 : StringField(*err, "message");
+                t.streamOutOfMemory = IsOutOfMemoryError(0, err->dump());
+                continue;
+            }
             if (!j.contains("choices") || j["choices"].empty()) continue;
             const auto& choice = j["choices"][0];
             if (!choice.contains("delta")) continue;
@@ -6651,6 +6781,13 @@ void ChatFrame::OnSummaryStreamDone(Thread& t, WebResponse resp) {
         FinalizeTurn(t, true);
         return;
     }
+    // Out of memory: the older messages wait for their summary instead of being
+    // dropped without one. The wait shows only the text of the server's error.
+    if (resp.ok ? t.streamOutOfMemory
+                : !resp.networkError && IsOutOfMemoryError(resp.status, t.summarySseBuf)) {
+        if (!resp.ok) t.sseBuf = t.summarySseBuf;
+        if (WaitForMemory(t, resp.ok ? t.streamError : ExtractErrorBody(t).utf8_string())) return;
+    }
     if (!resp.ok) {
         std::string err = resp.error.empty() ? "HTTP error" : resp.error;
         ApplyCompaction(t, false, std::string{}, err);
@@ -6667,6 +6804,8 @@ void ChatFrame::OnSummaryStreamDone(Thread& t, WebResponse resp) {
                                      || summary[lead] == ' ' || summary[lead] == '\t'))
         ++lead;
     summary = summary.substr(lead);
+    EndMemoryWait(t);
+    t.memoryTries = 0;
     ApplyCompaction(t, !summary.empty(), summary, std::string{});
   } catch (const std::exception& e) {
     std::fprintf(stderr, "[OnSummaryStreamDone] exception: %s\n", e.what());
