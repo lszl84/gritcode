@@ -113,6 +113,9 @@ class Grit:
     def set_local_server(self, address):
         return self._call("setLocalServer", {"address": address})
 
+    def set_local_memory_wait(self, wait):
+        return self._call("setLocalMemoryWait", {"wait": bool(wait)})
+
     def set_input(self, text="", images=()):
         return self._call("setInput", {"text": text, "images": list(images)})
 

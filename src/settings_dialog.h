@@ -48,6 +48,7 @@ private:
     wxTextCtrl*   localServer_   = nullptr;
     wxStaticText* localStatus_   = nullptr;
     int           localCheck_    = 0;  // the latest CheckLocalServer
+    wxCheckBox*   memoryWaitCb_  = nullptr;
     wxCheckBox*   mistralEuCb_   = nullptr;
     wxCheckBox*   gritHistoryCb_ = nullptr;
     wxChoice*     effortChoice_  = nullptr;

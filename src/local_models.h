@@ -64,6 +64,11 @@ std::string LocalRecordId(const std::string& id);
 bool IsLocalRecordId(const std::string& recorded);
 std::string LocalIdFromRecord(const std::string& recorded);
 
+// Whether an error (its HTTP status, 0 for one inside a reply's stream, and
+// its text or JSON) says that the server had too little memory. That passes
+// once other programs free some, unlike what is wrong with a request.
+bool IsOutOfMemoryError(int status, std::string error);
+
 // Request messages as local servers take them, from gritcode's own: only the
 // standard fields, a `content` in every message, and tool call arguments that
 // are always a JSON object, with strings over `maxArgChars` shortened.

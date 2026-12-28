@@ -80,6 +80,8 @@ Gritcode works with any server that has an OpenAI-compatible API, such as oMLX, 
 
 In long threads, gritcode only adds to what it already sent a local server, so the server can reuse what it has read instead of reading the whole conversation again. Old tool outputs are shortened only when the context is full. If a model's step comes back empty or as an invalid tool call, gritcode asks it to try again, up to three times in a row.
 
+If the server runs out of memory, for example because another program needs it, the turn waits and tries again until there is enough. Press Escape to stop waiting, or turn this off in the **Local** tab.
+
 A thread on a local model sends its messages, images, subagents and project brief only to that server. If the server is down, the turn fails with a message instead of moving to a hosted model. The agent's web search and URL fetch tools still use the internet.
 
 When the server says a model has vision (oMLX does), it sees images directly: the ones you attach, and the ones the agent opens itself, such as a screenshot of its work. The last few stay in the conversation, and older ones are replaced by their path, so the model can open them again. If the server says a model takes only text, Gritcode warns you when you attach an image.

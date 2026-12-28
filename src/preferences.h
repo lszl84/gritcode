@@ -72,6 +72,11 @@ public:
     static std::string GetLocalServer();
     static void        SetLocalServer(const std::string& baseUrl);
 
+    // Whether a turn on a local model waits and tries again when the server is
+    // out of memory, instead of ending with its error. Defaults to true.
+    static bool GetLocalMemoryWait();
+    static void SetLocalMemoryWait(bool wait);
+
     // The local model picked last. A saved model index only says that it was
     // a local one: the server's list changes, so the id is what names it.
     static std::string GetLocalModelId();

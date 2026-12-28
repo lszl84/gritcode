@@ -233,6 +233,15 @@ void SettingsDialog::AddLocalPage() {
 
     AddKeyField(tab, sizer, Preferences::Provider::Local, "API key, if your server asks for one:");
 
+    memoryWaitCb_ = new wxCheckBox(tab, wxID_ANY,
+        "When the server is out of memory, wait and try again");
+    memoryWaitCb_->SetValue(Preferences::GetLocalMemoryWait());
+    memoryWaitCb_->SetToolTip(
+        "Other programs can leave a local model too little memory. The turn "
+        "then waits and tries again until there is enough, instead of ending "
+        "with an error. Escape stops the wait.");
+    sizer->Add(memoryWaitCb_, 0, wxLEFT | wxRIGHT | wxTOP, kMargin);
+
     sizer->AddSpacer(kMargin);
 }
 
@@ -436,6 +445,7 @@ void SettingsDialog::OnSave(wxCommandEvent& evt) {
 
     // The other settings.
     Preferences::SetLocalServer(NormalizeLocalServer(localServer_->GetValue().utf8_string()));
+    Preferences::SetLocalMemoryWait(memoryWaitCb_->IsChecked());
     Preferences::SetEnableGritHistory(gritHistoryCb_->IsChecked());
     Preferences::SetMistralEuEndpoint(mistralEuCb_->IsChecked());
     Preferences::SetReasoningEffort(
