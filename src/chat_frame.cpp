@@ -646,6 +646,38 @@ bool IsUserTurn(const nlohmann::json& m) {
            && !m.value("isSummary", false) && !m.value("nudge", false);
 }
 
+// After a failed request: takes the message it brought back out of `h`, so
+// that the next one doesn't follow it (two user messages in a row are refused
+// by some APIs). Finished tool rounds stay, as their work is done: the next
+// message goes on from there. Only when the server `rejected` the request
+// itself, which it would do again, does the newest round go too: what is left
+// then is a conversation it has accepted before. Returns whether a message of
+// the user's own went.
+bool DropUnanswered(std::vector<nlohmann::json>& h, bool rejected) {
+    bool promptDropped = false;
+    // Drops the last message if it has this role. A compaction may have put a
+    // summary after it. That stays, as do the messages it stands for.
+    auto drop = [&](const char* role) {
+        size_t end = h.size();
+        if (end > 0 && h[end - 1].value("isSummary", false)) --end;
+        if (end == 0) return false;
+        const auto& m = h[end - 1];
+        if (StringField(m, "role") != role || m.value("compacted", false)
+            || m.value("isSummary", false))
+            return false;
+        promptDropped = promptDropped || IsUserTurn(m);
+        h.erase(h.begin() + (end - 1));
+        return true;
+    };
+    drop("user");
+    if (rejected && drop("tool")) {
+        while (drop("tool")) {}
+        drop("assistant");
+        drop("user");
+    }
+    return promptDropped;
+}
+
 // What the user sees in place of a "nudge": the message gritcode sends on its
 // own to have a failed step redone (ChatFrame::RetryFailedStep).
 constexpr const char* kNudgeNotice =
@@ -5483,17 +5515,18 @@ void ChatFrame::OnStreamDone(Thread& t, WebResponse resp) {
         // retry; if it overflows again, fall through to the error path.
         const ModelRoute route =
             CompletionRoute(ModelIndexFor(t), t.turnModelIndex, remoteModels_);
+        bool isOverflow = false;
         // Local servers don't agree on the status for it.
-        if ((resp.status == 400 || (route.local && resp.status > 400)) && !t.overflowRetried) {
+        if (resp.status == 400 || (route.local && resp.status > 400)) {
             std::string errBody =
                 ExtractErrorBody(t).ToStdString(wxConvUTF8);
             // Mistral's "prompt too long" is error code 3059.
-            bool isOverflow =
+            isOverflow =
                 (errBody.find("context") != std::string::npos
                  && (errBody.find("token") != std::string::npos
                      || errBody.find("maximum") != std::string::npos))
                 || errBody.find("(code 3059)") != std::string::npos;
-            if (isOverflow && ForceCompactForOverflow(t)) {
+            if (isOverflow && !t.overflowRetried && ForceCompactForOverflow(t)) {
                 t.overflowRetried = true;
                 return;
             }
@@ -5543,7 +5576,13 @@ void ChatFrame::OnStreamDone(Thread& t, WebResponse resp) {
         }
         wxString body = ExtractErrorBody(t);
         if (!body.IsEmpty()) detail += "\n\n" + body;
-        HandleCompletion(t, detail);
+        // Sending the same again would fail the same way, unlike after a
+        // server or network failure.
+        const bool rejected = isOverflow
+                              || (!resp.networkError
+                                  && (resp.status == 400 || resp.status == 413
+                                      || resp.status == 415 || resp.status == 422));
+        HandleCompletion(t, detail, /*freeModelStall=*/false, rejected);
         return;
     }
 
@@ -5581,7 +5620,7 @@ wxString ChatFrame::ExtractErrorBody(const Thread& t) {
 }
 
 void ChatFrame::HandleCompletion(Thread& t, const wxString& errorIfFailed,
-                                 bool freeModelStall) {
+                                 bool freeModelStall, bool rejected) {
     // Pure-reasoning response (model returned reasoning_content but no content
     // or tool_calls): emit the thinking block here so the user sees what the
     // model produced. No-op if a prior content/tool delta already emitted it.
@@ -5591,39 +5630,13 @@ void ChatFrame::HandleCompletion(Thread& t, const wxString& errorIfFailed,
         // A subagent's turn is never retried: its history stays, showing the
         // task and how far it got.
         const bool rollBack = t.parent.empty();
-        bool promptRolledBack = rollBack;
-        // Roll back the failed turn from t.history: drop any tool messages plus
-        // the trailing user message that triggered this turn. Without this,
-        // every retry would carry a growing tail of orphan user messages and
-        // every subsequent request would 400 (consecutive same-role rule).
-        // The canvas keeps the rendered prompt + error blocks so the user sees
-        // what happened — only the model's view of history is rewound.
-        while (rollBack && !t.history.empty()) {
-            // A summary stands for the messages it replaced, so it stays, and
-            // so does what the model still has from before it. Only a prompt
-            // sent right before the compaction goes.
-            if (t.history.back().value("isSummary", false)) {
-                const auto prompt = t.history.end() - 2;
-                promptRolledBack = t.history.size() > 1 && IsUserTurn(*prompt)
-                                   && !prompt->value("compacted", false);
-                if (promptRolledBack) t.history.erase(prompt);
-                break;
-            }
-            std::string role = t.history.back().value("role", std::string{});
-            if (role == "tool" || role == "assistant") {
-                t.history.pop_back();
-                continue;
-            }
-            if (role == "user") {
-                // After a retried step only the nudge goes: the user's own
-                // message stays.
-                promptRolledBack = IsUserTurn(t.history.back());
-                t.history.pop_back();
-            }
-            break;
-        }
+        const bool promptRolledBack = rollBack && DropUnanswered(t.history, rejected);
+        wxString notice = errorIfFailed;
+        if (rollBack && !promptRolledBack && !t.history.empty()
+            && StringField(t.history.back(), "role") == "tool")
+            notice += "\n\nThe finished steps are kept. Say \"continue\" to go on from there.";
         ShowTurnFailure(t, freeModelStall ? FreeModelStallNotice()
-                                          : NoticeBlock(errorIfFailed),
+                                          : NoticeBlock(notice),
                         promptRolledBack);
         FinalizeTurn(t, true);
         return;

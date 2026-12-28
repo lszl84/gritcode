@@ -213,6 +213,11 @@ nlohmann::json MistralWireMessages(const nlohmann::json& messages) {
         std::string text;
         if (const auto c = m.find("content"); c != m.end()) text = SplitContent(*c).text;
 
+        // The API refuses a user message right after tool results, where a turn
+        // was cancelled or its next request failed.
+        if (role == "user" && !out.empty() && StringOf(out.back(), "role") == "tool")
+            out.push_back({{"role", "assistant"}, {"content", "(interrupted)"}});
+
         json w = {{"role", role}};
         if (role == "assistant") {
             const std::string reasoning = StringOf(m, "reasoning_content");
