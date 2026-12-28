@@ -313,7 +313,7 @@ private:
     wxString LinkUrlAt(const BlockPos& pos) const;
 
     // Paint helpers.
-    void PaintBlock(wxDC& dc, const Block& b, int yTop, BlockPos selStart, BlockPos selEnd, int blockIdx) const;
+    void PaintBlock(wxDC& dc, const Block& b, int yTop, int viewH, BlockPos selStart, BlockPos selEnd, int blockIdx) const;
     void PaintThinkingDots(wxDC& dc, int xLeft, int yTop) const;
     // Render the visible (post-Relayout) region into a memory DC. Used both
     // for the on-screen paint and for refreshing the cache bitmap.

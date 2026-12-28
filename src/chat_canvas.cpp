@@ -945,10 +945,14 @@ void ChatCanvas::WrapRuns(wxDC& dc, const std::vector<InlineRun>& runs,
         // Long unbroken tokens (huge URLs, base64 blobs) are rare and expensive
         // to keep as cache keys, so measure them directly and skip the cache.
         if ((int)t.text.size() > kMaxCacheTokenChars) {
+            // In pieces, and no further than needed: Pango's widths overflow on
+            // a 300,000-character word, which then seemed to fit on one line.
             MeasSetFont(dc, f);
-            wxCoord ww = 0, hh = 0;
-            MeasExtent(dc, t.text, &ww, &hh);
-            tw = ww;
+            for (size_t at = 0; at < t.text.size() && tw <= maxW; at += kMaxCacheTokenChars) {
+                wxCoord ww = 0, hh = 0;
+                MeasExtent(dc, t.text.Mid(at, kMaxCacheTokenChars), &ww, &hh);
+                tw += ww;
+            }
         } else {
             std::wstring key = std::to_wstring(fi) + L'\x1f' + t.text.ToStdWstring();
             auto it = widthCache_.find(key);
@@ -1396,7 +1400,7 @@ void ChatCanvas::RenderViewport(wxDC& dc, int viewY, int width, int height,
         const int blockBottom = blockTop + b.cachedHeight;
         // Translate canvas-coord block top to client coords for PaintBlock.
         const int yTopClient = blockTop - viewY;
-        PaintBlock(dc, b, yTopClient, selStart, selEnd, (int)i);
+        PaintBlock(dc, b, yTopClient, height, selStart, selEnd, (int)i);
         (void)blockBottom;
         ++painted;
     }
@@ -1507,7 +1511,7 @@ static void DrawChevron(wxDC& dc, int x, int y, int size, bool expanded) {
     dc.DrawPolygon(3, pts);
 }
 
-void ChatCanvas::PaintBlock(wxDC& dc, const Block& b, int yTop, BlockPos selStart, BlockPos selEnd, int blockIdx) const {
+void ChatCanvas::PaintBlock(wxDC& dc, const Block& b, int yTop, int viewH, BlockPos selStart, BlockPos selEnd, int blockIdx) const {
     const char* tag = "PaintBlock";
     switch (b.type) {
         case BlockType::Paragraph:  tag = "PaintBlock:Paragraph"; break;
@@ -1548,6 +1552,14 @@ void ChatCanvas::PaintBlock(wxDC& dc, const Block& b, int yTop, BlockPos selStar
         }
         const auto& g = LineGlyphs(dc, b, wl);
         return std::make_pair(g[ss], g[se]);
+    };
+
+    // Lines out of view are skipped: a long block has thousands, and drawing
+    // them all on every frame of the thinking animation took GTK so long that
+    // the app handled nothing else. A line of slack covers glyphs that reach
+    // out of their line.
+    auto outOfView = [viewH](int y, const WrappedLine& wl) {
+        return y + 2 * wl.height < 0 || y - wl.height > viewH;
     };
 
     if (b.type == BlockType::Image) {
@@ -1612,6 +1624,7 @@ void ChatCanvas::PaintBlock(wxDC& dc, const Block& b, int yTop, BlockPos selStar
                 int yLine = rowTextY0 + std::max(0, (rowH - innerH) / 2);
 
                 for (const auto& wl : cell.lines) {
+                    if (outOfView(yLine, wl)) { yLine += wl.height; continue; }
                     int lineW = wl.lineWidth;
                     int xBase = colTextX0;
                     TableAlign al = b.tableAligns[c];
@@ -1735,6 +1748,7 @@ void ChatCanvas::PaintBlock(wxDC& dc, const Block& b, int yTop, BlockPos selStar
             const int textXLeft = blockX + kToolPadX;
             int yLine = yTop + b.toolHeaderH + kToolGap;
             for (const auto& wl : b.lines) {
+                if (outOfView(yLine, wl)) { yLine += wl.height; continue; }
                 if (blockSelected && !fullySelected) {
                     int lineSelStart = std::max(bSelStart - wl.textStart, 0);
                     int lineSelEnd = std::min(bSelEnd - wl.textStart, (int)wl.text.size());
@@ -1887,6 +1901,7 @@ void ChatCanvas::PaintBlock(wxDC& dc, const Block& b, int yTop, BlockPos selStar
             const int textXLeft = blockX + kToolPadX;
             dc.SetFont(fontCode_);
             for (const auto& wl : b.lines) {
+                if (outOfView(yLine, wl)) { yLine += wl.height; continue; }
                 if (blockSelected && !fullySelected) {
                     int lineSelStart = std::max(bSelStart - wl.textStart, 0);
                     int lineSelEnd = std::min(bSelEnd - wl.textStart, (int)wl.text.size());
@@ -1925,6 +1940,7 @@ void ChatCanvas::PaintBlock(wxDC& dc, const Block& b, int yTop, BlockPos selStar
         dc.SetFont(fontCode_);
         dc.SetTextForeground(pal.codeFg);
         for (const auto& wl : b.lines) {
+            if (outOfView(yLine, wl)) { yLine += wl.height; continue; }
             // Selection highlight.
             if (blockSelected) {
                 int lineSelStart = std::max(bSelStart - wl.textStart, 0);
@@ -1965,6 +1981,7 @@ void ChatCanvas::PaintBlock(wxDC& dc, const Block& b, int yTop, BlockPos selStar
 
     int yLine = textYTop;
     for (const auto& wl : b.lines) {
+        if (outOfView(yLine, wl)) { yLine += wl.height; continue; }
         if (blockSelected) {
             int lineSelStart = std::max(bSelStart - wl.textStart, 0);
             int lineSelEnd = std::min(bSelEnd - wl.textStart, (int)wl.text.size());

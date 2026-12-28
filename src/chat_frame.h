@@ -804,9 +804,10 @@ private:
     // After State_Completed: if any tool_calls were accumulated, dispatch them
     // and continue; otherwise finalize the turn. freeModelStall renders the
     // friendly "free model stopped responding" notice instead of a generic
-    // error (same history rollback + finalize path).
+    // error (same history rollback + finalize path). rejected: the server
+    // refused the request itself, and would again (see DropUnanswered).
     void HandleCompletion(Thread& t, const wxString& errorIfFailed,
-                          bool freeModelStall = false);
+                          bool freeModelStall = false, bool rejected = false);
     // wasCancelledOrError=true (any failure path) lands us in idle-queue
     // mode if the queue is non-empty so the user decides whether to
     // Continue. Default false (natural completion) auto-dispatches.

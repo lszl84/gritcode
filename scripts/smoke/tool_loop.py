@@ -271,10 +271,66 @@ try:
     check(wait_for(lambda: shown(g).count("Context compacted") > seen), "one more compaction,")
     g.cancel()
     g.wait_idle(timeout=20, poll=0.2)
+    time.sleep(Handler.delay)  # the fake still answers it, with a scripted reply if there is one
     Handler.delay = 0.1
     last = json.dumps(turn(g, "after the cancel")[0]["messages"])
     check("Fake summary." in last and "after the cancel" in last,
           "cancelled right after: the next message still brings the summary")
+
+    print("-- a server that fails in the middle of a turn")
+    deepseek = next(m for m in g.preferences()["models"] if m.startswith("DeepSeek"))
+    for name in ("Local: roomy", deepseek, "Mistral 5 Flash"):
+        g.new_thread(P)
+        pick(g, name)
+        turn(g, "the first thing")
+
+        def step(n):
+            return [event({"tool_calls": [{"index": 0, "id": f"s{n}", "type": "function",
+                    "function": {"name": "bash", "arguments": json.dumps(
+                        {"command": f"echo step-{n}-done"})}}]}), event({}, "tool_calls")]
+
+        def go(message, *replies):
+            Handler.script = list(replies)
+            sent = [b for b in turn(g, message) if b.get("tools")]
+            Handler.script = []
+            return sent
+
+        def paired(b):
+            """Every tool call has its result and the other way round, and
+            Mistral gets no user message right after a result."""
+            m = b["messages"]
+            calls = [c["id"] for x in m for c in x.get("tool_calls") or []]
+            return alternates(b) and calls == [x["tool_call_id"] for x in m if x["role"] == "tool"] \
+                and not ("Mistral" in name and any(
+                    x["role"] == "tool" and y["role"] == "user" for x, y in zip(m, m[1:])))
+
+        failed = go("do the work", step(1), step(2), 500)
+        check(len(failed) == 3 and "finished steps are kept" in shown(g)
+              and g.status()["input"] == "", f"{name}: a 500 after two steps is shown")
+        again = go("continue")[0]
+        text = json.dumps(again["messages"])
+        check(all(text.count(x) == 1 for x in ("do the work", '"continue"'))
+              and "step-1-done" in text and "step-2-done" in text and paired(again),
+              "the next message goes on from both steps")
+        check(extends(failed[-1], again), "and only adds to what was sent")
+
+        go("more work", step(3), 500)
+        go("are you there", 500)
+        again = go("now?")[0]
+        text = json.dumps(again["messages"])
+        check("step-3-done" in text and "are you there" not in text and paired(again),
+              "a second failure takes back only its own message")
+
+        go("other work", step(4), step(5), 400)
+        again = go("go on")[0]
+        text = json.dumps(again["messages"])
+        check("step-4-done" in text and "step-5-done" not in text and "other work" in text
+              and paired(again), "a refused request loses only the step that was refused")
+        go("bad work", step(6), 400)
+        again = go("fine")[0]
+        text = json.dumps(again["messages"])
+        check("step-6-done" not in text and "bad work" not in text and paired(again),
+              "or the whole turn if that was its first step")
 
     print("-- a context size not known yet")
     g.new_thread(P)
