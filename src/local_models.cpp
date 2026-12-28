@@ -69,6 +69,12 @@ std::string WireArguments(const std::string& args, size_t max) {
     return parsed.dump(-1, ' ', false, json::error_handler_t::replace);
 }
 
+const json* ArrayOf(const json& obj, const char* key) {
+    if (!obj.is_object()) return nullptr;
+    const auto it = obj.find(key);
+    return it != obj.end() && it->is_array() ? &*it : nullptr;
+}
+
 }  // namespace
 
 std::string NormalizeLocalServer(std::string_view typed) {
@@ -121,15 +127,45 @@ std::vector<LocalModel> ParseLocalModels(const std::string& body) {
     return out;
 }
 
+void AddLoadedWindows(std::vector<LocalModel>& models, const std::string& body) {
+    const json j = json::parse(body, nullptr, /*allow_exceptions=*/false);
+    const json* entries = ArrayOf(j, "models");
+    if (!entries) return;
+    auto set = [&models](const std::string& id, int window) {
+        if (id.empty() || window <= 0) return;
+        for (LocalModel& m : models)
+            if (m.id == id && (m.contextWindow <= 0 || window < m.contextWindow))
+                m.contextWindow = window;
+    };
+    for (const json& e : *entries) {
+        // Ollama's running models.
+        set(StringOf(e, "model"), IntOf(e, "context_length"));
+        // LM Studio's models, each with the copies of it that are loaded.
+        // Their max_context_length is only what the model could do.
+        if (const json* loaded = ArrayOf(e, "loaded_instances")) {
+            for (const json& copy : *loaded) {
+                if (!copy.is_object() || !copy.contains("config")) continue;
+                const int window = IntOf(copy["config"], "context_length");
+                const std::string key = StringOf(e, "key"), id = StringOf(copy, "id");
+                set(key, window);
+                if (id != key) set(id, window);
+            }
+        }
+    }
+}
+
 LocalModelsResult FetchLocalModels(const std::string& baseUrl, const std::string& apiKey,
                                    WebCancelToken* token) {
-    WebRequestSpec spec;
-    spec.url = baseUrl + "/models";
-    spec.connectTimeoutSeconds = 3;
-    spec.idleTimeoutSeconds = 5;
-    spec.headers.push_back({"Accept", "application/json"});
-    if (!apiKey.empty()) spec.headers.push_back({"Authorization", "Bearer " + apiKey});
-    const WebResponse resp = RequestSync(std::move(spec), token);
+    auto get = [&](const std::string& url) {
+        WebRequestSpec spec;
+        spec.url = url;
+        spec.connectTimeoutSeconds = 3;
+        spec.idleTimeoutSeconds = 5;
+        spec.headers.push_back({"Accept", "application/json"});
+        if (!apiKey.empty()) spec.headers.push_back({"Authorization", "Bearer " + apiKey});
+        return RequestSync(std::move(spec), token);
+    };
+    const WebResponse resp = get(baseUrl + "/models");
 
     LocalModelsResult result;
     if (resp.status == 401 || resp.status == 403) {
@@ -141,6 +177,16 @@ LocalModelsResult FetchLocalModels(const std::string& baseUrl, const std::string
         result.models = ParseLocalModels(resp.body);
         if (result.models.empty())
             result.error = "The server at " + baseUrl + " lists no chat models";
+        // LM Studio and Ollama leave the context window out of that list, and
+        // tell it in their own API once a model is loaded.
+        const std::string root = baseUrl.substr(0, baseUrl.find('/', baseUrl.find("://") + 3));
+        for (const char* path : {"/api/v1/models", "/api/ps"}) {
+            if (std::ranges::none_of(result.models,
+                                     [](const LocalModel& m) { return m.contextWindow <= 0; }))
+                break;
+            if (const WebResponse r = get(root + path); r.ok)
+                AddLoadedWindows(result.models, r.body);
+        }
     }
     return result;
 }

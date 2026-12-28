@@ -37,7 +37,7 @@ BIN = os.path.abspath(ARGS[0] if ARGS else "build/gritcode")
 MODEL_ENV = [] if LIVE else [f"GRIT_FREE_MODEL_URL={serve()}"]
 DATA = tempfile.mkdtemp(prefix="grit-subagents-")
 FAKE = os.path.join(DATA, "fakebin")
-PORT = random.randint(18900, 18999)
+PORT = int(os.environ.get("GRIT_MCP_PORT") or random.randint(18900, 18999))
 CLAUDE_ROW = 6  # Kilo Free, the DeepSeek and Mistral fallback models, then Claude
 failures = 0
 

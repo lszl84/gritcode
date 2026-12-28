@@ -72,17 +72,16 @@ public:
     static std::string GetLocalServer();
     static void        SetLocalServer(const std::string& baseUrl);
 
-    // The most context (tokens) to use with a local model, whatever its
-    // server reports. 0, the default, goes by the server.
-    static int  GetLocalContextLimit();
-    static void SetLocalContextLimit(int tokens);
-
-    // The local model picked last, and the context window its server gave
-    // for it. A saved model index only says that it was a local one: the
-    // server's list changes, so the id is what names it.
+    // The local model picked last. A saved model index only says that it was
+    // a local one: the server's list changes, so the id is what names it.
     static std::string GetLocalModelId();
-    static int         GetLocalModelWindow();
-    static void        SetLocalModel(const std::string& id, int contextWindow);
+    static void        SetLocalModelId(const std::string& id);
+    // The context window (tokens) a server gave for a model, or 0. Some
+    // servers tell it only while the model is loaded.
+    static int  GetLocalModelWindow(const std::string& server, const std::string& id);
+    static void SetLocalModelWindow(const std::string& server, const std::string& id, int tokens);
+    // Takes over the one window 0.8.0 saved. Call once at startup.
+    static void MigrateLocalModelWindow();
 
     // ---- API keys (wxSecretStore) ----
 

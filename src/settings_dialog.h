@@ -47,7 +47,6 @@ private:
     wxNotebook*   book_          = nullptr;
     wxTextCtrl*   localServer_   = nullptr;
     wxStaticText* localStatus_   = nullptr;
-    wxChoice*     localLimitChoice_ = nullptr;
     int           localCheck_    = 0;  // the latest CheckLocalServer
     wxCheckBox*   mistralEuCb_   = nullptr;
     wxCheckBox*   gritHistoryCb_ = nullptr;

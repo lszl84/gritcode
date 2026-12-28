@@ -35,16 +35,6 @@ const EffortLevel kClaudeEfforts[] = {
     {"high", "High"}, {"xhigh", "Extra high"}, {"max", "Max"},
 };
 
-// Choices for the most context to use with a local model; 0 goes by what the
-// server reports.
-struct ContextLimit {
-    int tokens;
-    const char* label;
-};
-const ContextLimit kContextLimits[] = {
-    {0, "Automatic"}, {32'768, "32K"}, {65'536, "64K"}, {131'072, "128K"}, {262'144, "256K"},
-};
-
 constexpr int kMargin = 12;
 
 }  // namespace
@@ -243,25 +233,6 @@ void SettingsDialog::AddLocalPage() {
 
     AddKeyField(tab, sizer, Preferences::Provider::Local, "API key, if your server asks for one:");
 
-    auto* limitRow = new wxBoxSizer(wxHORIZONTAL);
-    localLimitChoice_ = new wxChoice(tab, wxID_ANY);
-    const int current = Preferences::GetLocalContextLimit();
-    int sel = 0;
-    for (const ContextLimit& l : kContextLimits) {
-        const int i = localLimitChoice_->Append(l.label);
-        if (l.tokens == current) sel = i;
-    }
-    localLimitChoice_->SetSelection(sel);
-    localLimitChoice_->SetMinSize(FromDIP(wxSize(110, -1)));
-    localLimitChoice_->SetToolTip(
-        "How much of a conversation the model gets before gritcode summarizes "
-        "the older part. Automatic uses the context size the server reports, "
-        "or 32K when it reports none. Set a limit when the model gets slow or "
-        "runs out of memory in long threads, and no more than the context "
-        "size your server is set to.");
-    limitRow->Add(new wxStaticText(tab, wxID_ANY, "Context limit:"), 0, wxALIGN_CENTER_VERTICAL);
-    limitRow->Add(localLimitChoice_, 0, wxALIGN_CENTER_VERTICAL | wxLEFT, 8);
-    sizer->Add(limitRow, 0, wxLEFT | wxRIGHT | wxTOP, kMargin);
     sizer->AddSpacer(kMargin);
 }
 
@@ -465,8 +436,6 @@ void SettingsDialog::OnSave(wxCommandEvent& evt) {
 
     // The other settings.
     Preferences::SetLocalServer(NormalizeLocalServer(localServer_->GetValue().utf8_string()));
-    Preferences::SetLocalContextLimit(
-        kContextLimits[std::max(0, localLimitChoice_->GetSelection())].tokens);
     Preferences::SetEnableGritHistory(gritHistoryCb_->IsChecked());
     Preferences::SetMistralEuEndpoint(mistralEuCb_->IsChecked());
     Preferences::SetReasoningEffort(

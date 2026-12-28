@@ -233,6 +233,13 @@ private:
         // hit the output limit can say so instead of ending silently.
         std::string finishReason;
         int requestMaxTokens = 0;
+        // An error the server sent inside the reply's stream, and whether it
+        // was a tool call it couldn't parse and left out.
+        std::string streamError;
+        bool toolCallDropped = false;
+        // Failed steps the model was asked to redo since its last tool call
+        // that arrived (see RetryFailedStep).
+        int stepRetries = 0;
 
         // SSE parsing state. Doubles as raw-body capture: on a non-2xx response
         // the server sends a JSON error body instead of SSE, which lands here
@@ -380,7 +387,9 @@ private:
     std::thread localModelsWorker_;
     WebCancelToken localModelsCancel_;
     bool localModelsFetching_ = false;  // GUI thread only
+    std::string localModelsServer_;     // the address fetched from last
     std::chrono::steady_clock::time_point localModelsFetched_{};
+    std::set<std::string> localWindowsAsked_;  // local models already asked about after a reply
 
     // Graceful close — see OnClose.
     void RestoreSession();       // renders the active thread into the canvas + clears loading
@@ -587,6 +596,10 @@ private:
     // Rebuild t.history[0] for an existing (restored or switched-to) thread,
     // or after AGENTS.md or the brief changed.
     void RefreshSystemPrompt(Thread& t);
+    // Whether a loaded thread goes on with its saved system prompt: on a
+    // local model, when no more than the notes about its folder could differ.
+    // A new one would have the server read the whole conversation again.
+    bool KeepsSystemPrompt(Thread& t) const;
 
     // A titled top-level thread of a folder, open or only in the index.
     struct FolderThread {
@@ -719,7 +732,9 @@ private:
     void LogDebug(const std::string& line);
     void OpenDebugWindow();
     nlohmann::json BuildModelView(const Thread& t) const;
-    void PruneToolOutputs(nlohmann::json& tail) const;
+    // Marks the old tool outputs that requests carry shortened ("pruned" on
+    // the message; the full output stays in history).
+    void UpdatePrunedOutputs(Thread& t);
     void EmitImageBlock(Thread& t, const std::string& hash, const std::string& mime,
                         const std::string& name);
     void EmitImageBlocks(Thread& t, const nlohmann::json& images);  // a message's `images`
@@ -757,6 +772,10 @@ private:
     // return immediately); false if history fits and the caller should
     // proceed to send the normal request.
     bool MaybeCompactThenSend(Thread& t);
+    // After a reply without tool calls: if it was empty, or its call was
+    // dropped as invalid, asks the model to redo the step instead of ending
+    // the turn. False when the turn should end as usual.
+    bool RetryFailedStep(Thread& t);
     // Index into t.history marking the start of the verbatim tail (the most
     // recent ~kTailBudgetTokens of non-summary, non-system, non-compacted
     // messages). Messages before this index are the head to summarize. Never

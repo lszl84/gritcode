@@ -1,4 +1,5 @@
 #include "preferences.h"
+#include <nlohmann/json.hpp>
 #include <wx/config.h>
 #include <wx/fileconf.h>
 #include <wx/filename.h>
@@ -27,9 +28,9 @@ const char* kReasoningEffortKey = "/DeepSeek/ReasoningEffort";
 const char* kClaudeEffortKey  = "/Claude/Effort";
 const char* kMistralEuKey     = "/Mistral/EuEndpoint";
 const char* kLocalServerKey   = "/Local/Server";
-const char* kLocalLimitKey    = "/Local/ContextLimit";
 const char* kLocalModelKey    = "/Local/Model";
-const char* kLocalWindowKey   = "/Local/ModelContextWindow";
+const char* kLocalWindowsKey  = "/Local/ContextWindows";
+const char* kOldLocalWindowKey = "/Local/ModelContextWindow";  // 0.8.0: of kLocalModelKey
 
 // The first Mistral model's index (kMistralIndexBase in chat_frame.cpp).
 constexpr int kFirstMistralModel = 200;
@@ -131,29 +132,50 @@ void Preferences::SetLocalServer(const std::string& baseUrl) {
     cfg->Flush();
 }
 
-int Preferences::GetLocalContextLimit() {
-    const long v = wxConfigBase::Get()->ReadLong(kLocalLimitKey, 0L);
-    return v > 0 ? (int)v : 0;
-}
-
-void Preferences::SetLocalContextLimit(int tokens) {
-    auto* cfg = wxConfigBase::Get();
-    cfg->Write(kLocalLimitKey, (long)tokens);
-    cfg->Flush();
-}
-
 std::string Preferences::GetLocalModelId() {
     return wxConfigBase::Get()->Read(kLocalModelKey, wxString()).utf8_string();
 }
 
-int Preferences::GetLocalModelWindow() {
-    return (int)wxConfigBase::Get()->ReadLong(kLocalWindowKey, 0L);
-}
-
-void Preferences::SetLocalModel(const std::string& id, int contextWindow) {
+void Preferences::SetLocalModelId(const std::string& id) {
     auto* cfg = wxConfigBase::Get();
     cfg->Write(kLocalModelKey, wxString::FromUTF8(id));
-    cfg->Write(kLocalWindowKey, (long)contextWindow);
+    cfg->Flush();
+}
+
+namespace {
+// {"<server> <model id>": tokens}
+nlohmann::json LocalWindows() {
+    const std::string saved =
+        wxConfigBase::Get()->Read(kLocalWindowsKey, wxString()).utf8_string();
+    auto j = nlohmann::json::parse(saved, nullptr, /*allow_exceptions=*/false);
+    return j.is_object() ? j : nlohmann::json::object();
+}
+}  // namespace
+
+int Preferences::GetLocalModelWindow(const std::string& server, const std::string& id) {
+    const auto windows = LocalWindows();
+    const auto it = windows.find(server + " " + id);
+    return it != windows.end() && it->is_number_integer() ? it->get<int>() : 0;
+}
+
+void Preferences::MigrateLocalModelWindow() {
+    auto* cfg = wxConfigBase::Get();
+    const int tokens = (int)cfg->ReadLong(kOldLocalWindowKey, 0L);
+    if (tokens <= 0) return;
+    const std::string server = GetLocalServer(), id = GetLocalModelId();
+    if (GetLocalModelWindow(server, id) == 0) SetLocalModelWindow(server, id, tokens);
+    cfg->DeleteEntry(kOldLocalWindowKey, /*bDeleteGroupIfEmpty=*/false);
+    cfg->Flush();
+}
+
+void Preferences::SetLocalModelWindow(const std::string& server, const std::string& id,
+                                      int tokens) {
+    if (GetLocalModelWindow(server, id) == tokens) return;
+    auto windows = LocalWindows();
+    windows[server + " " + id] = tokens;
+    auto* cfg = wxConfigBase::Get();
+    cfg->Write(kLocalWindowsKey, wxString::FromUTF8(windows.dump(
+        -1, ' ', false, nlohmann::json::error_handler_t::replace)));
     cfg->Flush();
 }
 

@@ -166,8 +166,9 @@ try:
     g.new_thread(P)
     pick(g, "Local: mistral-text")
     sent = turn(g, look)
-    check(len(sent) == 2 and {b["path"] for b in sent} == {CHAT}
-          and "can't see images" in sent[-1]["messages"][-1]["content"],
+    chat = [b for b in sent if b.get("tools")]  # not the project brief, if it's written now
+    check(len(chat) == 2 and {b["path"] for b in sent} == {CHAT}
+          and "can't see images" in chat[-1]["messages"][-1]["content"],
           "a text-only model gets an error instead of another provider's eyes")
     briefs = [p for b, p in zip(Handler.bodies, Handler.paths)
               if str(b["messages"][0]["content"]).startswith("You write the project brief")]
@@ -184,10 +185,52 @@ try:
           "the summary reaches the model as a user turn")
     check(all(b["max_tokens"] < 32768 for b in sent), "max_tokens stays inside the window")
 
+    print("-- servers that tell the window only once a model is loaded")
+    Handler.models["/v1/models"] = [{"id": "big:latest"}, {"id": "lm/big"}, {"id": "silent"}]
+    # (name, path of its own API, its answer before and after loading)
+    servers = [
+        ("big:latest", "/api/ps", {"models": []},
+         {"models": [{"name": "big:latest", "model": "big:latest", "context_length": 200000}]}),
+        ("lm/big", "/api/v1/models",
+         {"models": [{"key": "lm/big", "loaded_instances": [], "max_context_length": 900000}]},
+         {"models": [{"key": "lm/big", "max_context_length": 900000, "loaded_instances": [
+             {"id": "lm/big", "config": {"context_length": 200000}}]}]}),
+    ]
+    # In lines: Linux takes many seconds to draw the fake's reply otherwise.
+    fill = tools(*[["bash", {"command": big + " | fold -w 80"}]] * 5)
+    compacted = lambda sent: any("compact a long" in b["messages"][0]["content"] for b in sent)
+    for name, path, before, after in servers:
+        label = "Local: " + name.split("/")[-1]
+        Handler.models.pop("/api/ps", None)
+        Handler.models.pop("/api/v1/models", None)
+        Handler.models[path] = before
+        g.set_local_server(host)
+        check(wait_for(lambda: label in local_rows(g)), f"{name} is listed")
+        time.sleep(0.5)
+        g.new_thread(P)
+        pick(g, label)
+        asked = Handler.gets.count(path)
+        Handler.models[path] = after
+        turn(g, "hello")
+        check(wait_for(lambda: Handler.gets.count(path) > asked), f"{path} is asked after a reply")
+        time.sleep(0.5)
+        check(not compacted(turn(g, fill)), "and its window is used in full")
+        Handler.models[path] = before
+        g.set_local_server(host)
+        time.sleep(0.7)
+        check(not compacted(turn(g, "more")), "also after the model is unloaded")
+    g.new_thread(P)
+    pick(g, "Local: silent")
+    check(compacted(turn(g, fill)), "a model whose window nobody tells gets the small one")
+    g.set_local_server(f"{host}/local/v1")
+    wait_for(lambda: "Local: mistral-text" in local_rows(g))
+    pick(g, "Local: mistral-text")
+
     print("-- the server goes away")
+    lists = Handler.gets.count("/local/v1/models")
     Handler.models["/local/v1/models"] = Handler.models["/local/v1/models"][:1]
     g.set_local_server(f"{host}/local/v1")
-    check(wait_for(lambda: Handler.gets.count("/local/v1/models") >= 2), "the list is fetched again")
+    check(wait_for(lambda: Handler.gets.count("/local/v1/models") > lists), "the list is fetched again")
     time.sleep(0.5)
     check("Local: mistral-text" in local_rows(g), "the selected model stays though it's gone")
     with socket.socket() as s:
