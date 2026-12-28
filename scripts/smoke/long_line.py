@@ -130,6 +130,21 @@ try:
                              "caretOff": 50100})
     check(g._call("getSelection")["text"].replace("\n", "") == LONG[100:50100],
           "selecting across it gives its text")
+
+    print("-- very long text while a turn runs")
+    # Drawing all of it on every frame of the thinking animation left GTK no
+    # time for anything else, so the reply never came in.
+    big = ["bash", {"command": "head -c 24000 /dev/zero | tr '\\0' a"}]
+    for what, message in (("ten long outputs repeated in a reply", tools(*[big] * 10)),
+                          ("the turn after it", tools(big, big)),
+                          ("a 400 KB prompt", "z" * 400000)):
+        g.send(message)
+        worst = slowest_reply(g)
+        check(worst < 1, f"{what}: the app keeps answering (slowest reply {worst:.2f} s)")
+        g.wait_idle(timeout=30, poll=0.2)
+    i = [i for i, b in enumerate(g.blocks()) if b["type"] == "user"][-1]
+    box = next(b for b in g._call("getGeometry")["blocks"] if b["index"] == i)
+    check(box["height"] > 10000, f"the prompt wraps (height {box['height']})")
 finally:
     os.kill(pid, 15)
 
